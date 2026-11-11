@@ -301,6 +301,19 @@ def job_logs(payload: dict) -> dict:
     job_id = str(payload.get("job_id") or "").strip()
     if not job_id:
         raise ValueError("'job_id' is required")
+    # One call returns new output on both streams plus the job state, and comes
+    # back as soon as either grows. The client used to poll status and then read
+    # the log, which quantised output arrival to the polling interval and made
+    # evenly spaced output look like it stuttered.
+    if "cursors" in payload or payload.get("follow"):
+        cursors = payload.get("cursors") or {}
+        return JOBS.follow(
+            job_id,
+            {"stdout": int(cursors.get("stdout") or 0),
+             "stderr": int(cursors.get("stderr") or 0)},
+            wait=float(payload.get("wait") or 0.0),
+            max_bytes=int(payload.get("max_bytes") or 65536),
+        )
     return JOBS.read_log(
         job_id,
         which=str(payload.get("stream") or "stdout"),
@@ -998,6 +1011,11 @@ def fs_op(payload: dict) -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "WinBridge/" + VERSION
     protocol_version = "HTTP/1.1"
+    # Nagle must be off on both ends. The status line and the headers leave as
+    # separate small writes, and with Nagle on the second one waits for the
+    # peer's delayed ACK - the classic 40 ms stall that made every `wl` request
+    # cost ~100 ms through the SSH tunnel (two stalls per request).
+    disable_nagle_algorithm = True
 
     def handle(self) -> None:
         try:
@@ -1010,12 +1028,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code: int, obj: dict) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        # One write for the whole response. Writing status line, headers and body
+        # separately produced 2-3 small segments per reply, which is exactly what
+        # triggers Nagle + delayed ACK; a single send() cannot be batched.
+        head = (
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "Content-Length: %d\r\n"
+            "Cache-Control: no-store\r\n"
+            "\r\n" % (code, self.responses.get(code, ("Unknown",))[0], len(body))
+        ).encode("latin-1")
+        try:
+            self.wfile.write(head + body)
+        except (ConnectionResetError, BrokenPipeError):
+            raise
+        self.log_request(code)
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization") or ""
@@ -1139,6 +1166,13 @@ def main() -> int:
     JOBS = jobs.JobManager(APP_DIR)
     JOBS.recover()
     JOBS.prune(max_age_days=int(os.environ.get("WL_JOB_KEEP_DAYS") or 7))
+
+    # Pre-start the resident cmd/powershell interpreters. Starting one per
+    # command costs ~110 ms (cmd) or ~370 ms (powershell) on Windows, which is
+    # the bulk of a short command's latency; doing it here once, in the
+    # background, makes the user's very first `wl run` fast too. A failure is
+    # not fatal - every job falls back to spawning its own process.
+    threading.Thread(target=JOBS.warm_up, name="warm-up", daemon=True).start()
 
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)

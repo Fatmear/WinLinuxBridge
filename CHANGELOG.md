@@ -8,8 +8,101 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `example/` AI skill library in the delivery folder. `example/README.md` is the
+  product doc (rules, single-responsibility splitting, how to add a skill),
+  `example/SKILLS.md` is the local skill index and `example/_template/` is the
+  skeleton for a new skill. `docs/AI-AGENT.md` now tells agents to reuse a skill
+  before writing code, to split a skill that covers two topics, and to record a
+  new one whenever a task repeats, takes long to diagnose or depends on machine
+  facts.
+- Skill folders and `SKILLS.md` are **local assets**: `.gitignore` keeps them out
+  of the repository, `tools/package_release.py` never puts them in a release
+  archive, and install/update only refreshes the product doc and template while
+  seeding `SKILLS.md` once when it is missing. An agent's accumulated skills
+  therefore survive upgrades.
+- `wl lanes` lists the local skills and points at `README.md` then `SKILLS.md`;
+  `wl --help` explains the same order.
+- `tools/verify.sh` checks the three seed files and only warns when a local skill
+  has no `README.md`, so a machine-specific skill can never fail a product check.
+- A skill covers exactly one tool, action or platform. The docs spell out how to
+  split ("tool usage" vs "business flow", "chip specific" vs "platform neutral")
+  and how to link the halves instead of copying them: `omnicom-serial` documents
+  the OmniCOM commands and port ownership, `beken-flash` documents the
+  `bk_loader` switches and supported chips, `boot-log-capture` documents
+  gap-free capture. Each points at the others by path, never by duplication.
+
 ### Fixed
 
+- `wl run` output arrived in uneven bursts: the client drained `/job/logs`, then
+  waited on `/job/status` for up to 400 ms before draining again, so a line
+  printed just after a drain was delayed by up to a whole tick. A command that
+  prints exactly once per second therefore looked like it alternated fast/slow.
+  `/job/logs` now accepts byte cursors and returns new output **and** the job
+  state, answering the moment either the output grows or the state changes, so
+  arrivals follow the program instead of the polling interval. Measured gaps for
+  a 1 Hz command went from 0-400 ms of jitter to 970-1101 ms (spread 131 ms),
+  and `tools/verify.sh` now fails if the gaps widen again.
+- A busy warm shell was reported as a job result instead of falling back:
+  `wl run` printed `[winbridge] warm shell busy` as the command's output. Only
+  the "unavailable" case was handled, so two concurrent runs made the second one
+  appear to produce that line and exit 0. Both cases now take the normal spawn
+  path, and a command issued while another holds the shell completes normally
+  (~120 ms).
+- Short commands paid the interpreter start on every call: `cmd.exe` ~110 ms,
+  `powershell.exe` ~370 ms. The agent now keeps one shell of each kind resident
+  and feeds commands into it, which measures 120 ms -> 16 ms for cmd and
+  390 ms -> 1.5 ms for powershell, and a full `wl run` from ~500 ms to ~150 ms.
+  The warm-up command runs at agent boot, so the user's *first* call is fast too.
+  Correctness is preserved on purpose:
+  - every command still executes as a nested `cmd /c`, so `exit`, `set`, `cd`
+    and any other state cannot leak into the next call;
+  - a command holding the shell longer than `WL_WARM_LOCK_TIMEOUT` falls back to
+    spawning instead of queueing behind it;
+  - a timeout kills the whole process tree (`taskkill /T`), not just the shell,
+    so a hung child cannot keep the pipe open - without that a 2 s timeout took
+    29 s to return;
+  - commands containing `%` skip the warm cmd path (text fed to `cmd /K` is
+    parsed as a batch file, where `%i`/`%var%` expand differently);
+  - jobs with their own stdin, cwd, env or an explicit executable always spawn.
+  `WL_WARM_SHELLS=0` disables the whole mechanism.
+- Output on the warm path is written to the capture file line by line as it
+  arrives, so `wl run` keeps streaming instead of showing everything at the end.
+- The client speaks HTTP over a bare socket instead of `http.client`, which cost
+  ~48 ms of a ~60 ms client startup (it pulls in email/ssl machinery that is
+  useless against 127.0.0.1).
+- A closed local reader (Ctrl+C, `| head`) no longer crashes the client: streaming
+  stops printing, the job keeps running, and the real result is still reported.
+- Every `wl` request paid the classic Nagle + delayed-ACK stall. The agent sent
+  the status line, headers and body as separate small writes, and the client
+  pipelined its headers the same way, so each reply waited for a 40 ms delayed
+  ACK twice. The agent now disables Nagle and writes the whole response in one
+  `send`; the client sets `TCP_NODELAY` and keeps its connection alive. Request
+  cost dropped from ~105 ms to ~4 ms.
+- A finished job hashed its output files twice - once to record the digest and
+  again when building the summary. Size and digest now come from a single read,
+  and the summary reuses the recorded digest.
+- `request_id` lookup and registration touched the disk on every `wl run`. The
+  mapping is immutable once written, so it is cached in memory and persisted by
+  the background flusher instead.
+- The client starts its Python helper with `-S -B`: the helper is pure standard
+  library, so site initialisation was pure startup cost per call, and byte-code
+  caches never belong in the delivery folder.
+- `wl run` printed nothing until a command finished, so an endless loop
+  (`while (1 -eq 1) { ... }`) looked like a hung terminal. Text mode now streams
+  stdout/stderr while the job runs, one line at a time, exactly like a local
+  shell; the job is untouched, and stopping the client never kills it.
+- Short command latency: the create/RUNNING metadata snapshots no longer pay a
+  temp-file create plus rename each, the disk write moved off the manager lock,
+  and per-job sequence numbers stop a slow write from publishing a stale
+  snapshot (which could roll a finished job back to RUNNING on disk).
+- Text mode waits only 1 s in the submit call (`WL_START_WAIT_TEXT`) before
+  switching to streaming, instead of holding a slow-but-finished command's
+  output back for the whole submit window.
+- `wl version` (also `wl --version` / `wl -V`) prints the client version from
+  `VERSION` and the agent's version from `/ping`, and warns when they differ, so
+  a half-updated deployment is visible immediately.
 - Bridge clients reject error/non-object envelopes and missing job identities instead
   of reporting successful submission; JSON output remains JSON on transport errors.
 - Client wait budgets include submission time and bound status polls using a

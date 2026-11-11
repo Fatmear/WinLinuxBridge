@@ -17,6 +17,7 @@
 ```bash
 wl status            # 隧道 + 代理 + 三车道；'tunnel: OK' 才继续
 wl doctor --json     # 版本、可用 shell、超时上限、可访问路径、任务统计
+wl version           # 客户端/代理各自版本；不一致会提示（先修再干活）
 wl lanes             # 看共享目录里有什么
 ```
 
@@ -24,14 +25,107 @@ wl lanes             # 看共享目录里有什么
 "Windows 侧守护未运行"，并提示在 Windows 上双击 `win\start-gui.cmd` 点「启动」。
 守护每 10s 自愈一次，等 10~30s 再试一次即可。
 
-## 2. 短命令
+## 2. 技能库 `example/`：先复用，再动手
+
+`~/WinLinuxBridge/example/` 是**给 AI 的技能库**，里面每个子文件夹都是一件
+已经跑通过的事（OmniCOM 怎么用、怎么烧录、怎么抓启动日志……）。
+
+**技能是本地资产**：由 AI 在本机创建和维护，**不提交到仓库**，
+安装/更新也**不会覆盖或删除** `SKILLS.md` 与已有的技能目录
+（只有产品文档 `README.md` 和 `_template/` 会随版本刷新）。
+
+开工前按这个顺序做，别上来就写新脚本：
 
 ```bash
+ls ~/WinLinuxBridge/example/                   # 1. 有哪些技能
+cat ~/WinLinuxBridge/example/README.md         # 2. 规则与拆分原则
+cat ~/WinLinuxBridge/example/SKILLS.md         # 3. 技能清单：哪个技能解决哪类问题
+cat ~/WinLinuxBridge/example/<skill>/README.md # 4. 只读你要用的那一个
+```
+
+- 三个文件分工不同：`README.md` 讲规则，`SKILLS.md` 讲有哪些技能，
+  技能的 `README.md` 讲怎么做。**不要**把细节堆进前两个。
+- **先查，再写**。已有技能能覆盖 80% 的需求时，改参数复用它；
+  不要另起一份几乎一样的脚本。
+- 命中技能后，用它 README 里那条"最常用命令"先跑一次，
+  确认环境还是好的（端口、工具路径、板子状态都可能变了）。
+
+### 一个技能只讲一件事
+
+技能要**解耦**，否则越长越没人读，改一次影响一片。判据：
+
+| 问题 | 若"是" | 做法 |
+| --- | --- | --- |
+| 既有"工具怎么用"又有"业务流程"？ | 拆开 | 例：`omnicom-serial`（工具）与 `beken-flash`（流程）分开 |
+| 换个芯片/项目还有一半内容能用？ | 拆开 | 平台无关部分独立成技能 |
+| 超过 ~120 行还没讲完？ | 想想是不是两个技能 | 过长则复用率低 |
+
+拆分后靠**引用**串起来，而不是复制：
+
+```markdown
+前置条件：串口必须由 OmniCOM 独占。
+见 `../omnicom-serial/README.md`（open/close 与坑）。
+```
+
+参考划分（按需创建，别预先塞满）：
+
+| 技能 | 只回答 | 明确不写 |
+| --- | --- | --- |
+| `omnicom-serial` | OmniCOM 子命令、开/关端口、读日志、坑 | 烧录参数、镜像地址 |
+| `beken-flash` | bk_loader/BKFIL 参数、支持哪些芯片、烧完怎么验 | 串口怎么写读（引用上一条） |
+| `boot-log-capture` | reboot 后分段采集、日志拼接、成功判据 | 谁来开串口（引用 `omnicom-serial`） |
+
+### 必须主动沉淀技能
+
+下面任一情况出现，**在收工前**把一个新技能写进 `example/`，
+否则下一次还要重新试错：
+
+- 同一件事做了第二遍（同一段命令、同一个脚本改了第二轮）；
+- 排查超过 15 分钟才定位（"怎么定位"比结论更值得留下）；
+- 结论依赖本机事实（COM 口、工具版本、波特率、单板差异、路径）；
+- 你写了临时脚本并跑通了。
+
+做法：
+
+```bash
+ls ~/WinLinuxBridge/example/                       # 先搜，避免重复目录
+cp -r ~/WinLinuxBridge/example/_template ~/WinLinuxBridge/example/<新技能名>
+# 编辑 example/<新技能名>/README.md（用 _template 里的六段结构）
+vim ~/WinLinuxBridge/example/SKILLS.md             # 回技能清单加一行
+```
+
+写 `README.md` 的六段：**用途 / 前置条件 / 用法 / 判定标准 / 已知坑 / 验证**。
+命令必须是你**实际跑通过**的那一条，去掉令牌和密码。
+
+红线：令牌、密码、私钥不进 `example/`；超过 ~1 MB 的日志、固件、抓包
+放 `shared/` 或 `/tmp`；厂商输出原样记录，不要改写；
+**不要复制别的技能的内容**，引用路径即可。
+
+## 3. 短命令
+
+```bash
+wl version                                  # 客户端与 Windows 代理各自版本
 wl run "dir C:\Users"                       # 默认 PowerShell
 wl run --shell cmd "ipconfig /all"
 wl run --exe ping -- -n 2 127.0.0.1         # 结构化 argv，绕开所有引号层
 wl run --json "Get-Date"                    # 完整结构化结果
 ```
+
+`wl run` 在文本模式下**边跑边打印**：命令还在执行时，新输出就会出现在终端里，
+和本地终端一致。输出到达跟随程序本身，不受固定轮询间隔影响——每秒打印一行的
+命令就是每秒出现一行，不会忽快忽慢。所以下面这种写法不会再"卡住到超时"：
+
+```bash
+wl run --timeout 30 'while (1 -eq 1) { Get-Date -Format "HH:mm:ss"; Start-Sleep -Seconds 1 }'
+# 每秒打印一行；30 秒后 agent 杀掉进程树并报告 execution timeout
+```
+
+- `--json` / `--output summary` 不能流式（它们要完整记录），
+  只在命令结束后一次给出。
+- 流式输出保留 Windows 原始行尾（`\r\n`）。要在 Linux 上做文本比较，
+  先 `tr -d '\r'`。
+- 客户端中途断线/按 Ctrl+C **不会**杀掉 Windows 任务；用
+  `wl job status <id>` 继续跟，`wl job cancel <id>` 才终止。
 
 `--exe ... -- args...` 是**首选**写法：路径含空格、单引号、中文、UNC 时不会出错。
 `--shell none` 后的多个参数也按 argv 传递，保留空参数、引号和 shell 元字符；
@@ -50,7 +144,7 @@ wl run --json "Get-Date"                    # 完整结构化结果
 （采集上限截断或任务被重建），客户端的 `--since` 已回退到 0 并在 stderr
 提示，此时按从头读取处理，不要把它当成数据丢失的错误。
 
-## 3. 长任务（本手册最重要的一节）
+## 4. 长任务（本手册最重要的一节）
 
 ```bash
 # 1) 给一个稳定的 request-id：网络抖动后重发同一条，不会重复执行
@@ -66,7 +160,7 @@ wl job cancel  <id>                         # 只杀这个任务的进程树
 不要让 `wl run` 一直挂着等：`--no-wait` + 轮询 `job status` 更稳，
 重连后还能接着看，不会因为一次网络抖动就丢掉任务。
 
-## 4. 大输出：不要灌进上下文
+## 5. 大输出：不要灌进上下文
 
 ```bash
 wl run --output summary "Get-ChildItem C:\Reports -Recurse | Select-Object -First 500"
@@ -100,7 +194,7 @@ done
 - 采集上限是原地截断，文件不会出现 NUL 填充，也不会短暂膨胀到上限的数倍：
   并发读取方看到的始终是"至多 32 MB、全为真实输出"的内容。
 
-## 5. 多步与串口互斥
+## 6. 多步与串口互斥
 
 一次提交多步，减少跨桥往返：
 
@@ -122,7 +216,7 @@ wl batch --file /tmp/plan.json
   避免观察任务抢走控制权。
 - **不要**给 OmniCOM 另开端口或绕过它的 GUI 转发规则。
 
-## 6. GUI 自动化
+## 7. GUI 自动化
 
 ```bash
 wl ps                     # 找目标窗口
@@ -132,7 +226,7 @@ wl type "hello"
 wl shot /tmp/after.png    # 每步之后截图确认
 ```
 
-## 7. 文件交换
+## 8. 文件交换
 
 | 方向 | 做法 | 延迟 |
 | --- | --- | --- |
@@ -147,7 +241,7 @@ wl shot /tmp/after.png    # 每步之后截图确认
 单文件上限 64 MB。`wl put` 在本地先检查大小，`wl get` 的父目录不存在会自动创建。
 退出码：`0` 成功，`2` 代理拒绝或本地写入失败，`7` 隧道不可达，`1` 本地前置条件不满足。
 
-## 8. 访问 Windows 本机接口
+## 9. 访问 Windows 本机接口
 
 ```bash
 wl http http://127.0.0.1:5000/health
@@ -156,7 +250,7 @@ wl http http://127.0.0.1:5000/api/items -X POST -d '{"name":"x"}' -H 'Content-Ty
 
 这里 `127.0.0.1` 指的是 **Windows 的回环**，不是 Linux 的。
 
-## 9. 硬性规矩
+## 10. 硬性规矩
 
 1. **不要**从 Linux 反向连 Windows 端口；只有隧道这一条路。
 2. **不要**把大输出直接打印进上下文——用 `--output summary` 或游标读。
@@ -169,7 +263,7 @@ wl http http://127.0.0.1:5000/api/items -X POST -d '{"name":"x"}' -H 'Content-Ty
    - 等 30s（Windows 自愈）；
    - 仍失败就上报，不要盲目重跑任务。
 
-## 10. 自检
+## 11. 自检
 
 ```bash
 ~/WinLinuxBridge/tools/verify.sh          # 布局 + 链路

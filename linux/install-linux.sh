@@ -17,6 +17,13 @@ echo "root: $ROOT"
 mkdir -p "$ROOT/config" "$ROOT/logs" \
          "$ROOT/shared/from_win" "$ROOT/shared/to_win" "$ROOT/shared/shared"
 
+# AI skill library. SKILLS.md and the skill folders belong to this machine:
+# they are the agents' own notes, so an install or an update must never
+# overwrite or delete them. Creating the folder is the only thing to do here;
+# install-win.ps1 seeds SKILLS.md once when it is still missing.
+mkdir -p "$ROOT/example"
+chmod 755 "$ROOT/example" 2>/dev/null || true
+
 # Windows checkouts may carry CRLF; bash and sed both choke on it.
 # tr is used instead of sed because GNU sed does not reliably expand \r.
 for f in "$ROOT/linux/wl" "$ROOT/tools/verify.sh"; do

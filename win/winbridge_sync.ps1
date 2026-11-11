@@ -110,6 +110,8 @@ function Sync-Program {
     # A brand new local root (changed in the GUI, or a fresh machine) has no
     # win/linux/tools/docs yet. Pull those trees once so the mirror is complete
     # and the supervisor script actually exists locally.
+    # example/ is deliberately NOT mirrored: it holds the agents' local skills,
+    # and a recursive copy would overwrite notes that only exist on this side.
     foreach ($item in @('win', 'linux', 'tools', 'docs')) {
         $dir = Join-Path $local $item
         if (Test-Path -LiteralPath $dir) { continue }

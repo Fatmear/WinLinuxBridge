@@ -58,6 +58,7 @@ REQUIRED = [
     "tools/verify_cancel.sh", "tools/build-runtime.ps1",
     "tools/normalize-lf.py", "tools/package_release.py",
     "docs/USAGE.md", "docs/AI-AGENT.md",
+    "example/README.md", "example/SKILLS.md", "example/_template/README.md",
 ]
 
 # Text files that must never carry identity or secrets.
@@ -85,9 +86,23 @@ def is_text_candidate(name: str) -> bool:
 
 
 def iter_files(base: str):
-    """Yields (absolute path, archive-relative posix path)."""
+    """Yields (absolute path, archive-relative posix path).
+
+    `example/` is the AI skill library and lives on the customer machine: the
+    skills inside it are local environment knowledge, never product code. Only
+    the product doc, the local skill index and the template ship, so a skill an
+    agent wrote can never leak into a release archive or be overwritten by an
+    update.
+    """
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS]
+        relative_dir = os.path.relpath(dirpath, base).replace(os.sep, "/")
+        if relative_dir == "example" or relative_dir.startswith("example/"):
+            inner = relative_dir.split("/")[1] if "/" in relative_dir else ""
+            if inner and inner != "_template":
+                # A skill folder written by an agent: never shipped.
+                dirnames[:] = []
+                continue
         for name in filenames:
             if name in EXCLUDE_FILES:
                 continue

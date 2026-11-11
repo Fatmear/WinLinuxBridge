@@ -24,6 +24,16 @@ __pycache__/
 dist/
 build/
 
+# ---- AI skill library ----------------------------------------------------
+# example/ holds skills the AI agent creates on the customer machine. They are
+# local environment knowledge, not product code, so only the product doc, the
+# local skill index and the template ship in git. Everything else stays
+# untracked and is never overwritten or deleted by an install or update.
+example/*
+!example/README.md
+!example/SKILLS.md
+!example/_template/
+
 # ---- editors / OS --------------------------------------------------------
 .vscode/
 .idea/

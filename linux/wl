@@ -34,6 +34,10 @@ export WL_AGENT_PORT="$PORT" WL_AGENT_TOKEN="$TOKEN"
 export WL_CONNECT_TIMEOUT="${WL_CONNECT_TIMEOUT:-5}"
 export WL_WAIT_MARGIN="${WL_WAIT_MARGIN:-30}"
 JOB_CLIENT="$ROOT/linux/wl_job.py"
+# wl_job.py uses the standard library only. -S skips site initialisation, which
+# is ~10 ms of pure startup cost per `wl run`; -B keeps __pycache__ out of the
+# delivery folder. Neither changes behaviour.
+PY=(python3 -S -B)
 
 die() { printf 'wl: %s\n' "$*" >&2; exit 1; }
 usage_die() { printf 'wl: usage: wl %s\n' "$*" >&2; exit 2; }
@@ -150,10 +154,17 @@ WinLinuxBridge (Linux side)
   wl put <local> [win path]  upload a file to Windows
   wl rm <win path> [--dir]   delete a file (or an empty dir)
   wl lanes                   show the shared folder layout
+  wl version                 print client and agent versions
+  wl --version | wl -V       same as wl version
 
 Paths for ls/get/put/rm are relative to the Windows shared folder
 (%USERPROFILE%\WinLinuxBridge) unless absolute; absolute paths must stay
 inside the user profile.
+
+The folder example/ next to this script is a skill library for AI agents:
+read example/README.md for the rules, then example/SKILLS.md for the index,
+then the README.md of the matching skill. Skills are local assets: they are
+never committed, overwritten or deleted by an install or an update.
 EOF
 }
 
@@ -161,6 +172,11 @@ cmd="${1:-status}"
 [ $# -gt 0 ] && shift
 
 case "$cmd" in
+version|--version|-V)
+    [ -f "$JOB_CLIENT" ] || die "version: missing $JOB_CLIENT"
+    exec "${PY[@]}" "$JOB_CLIENT" version "$@"
+    ;;
+
 status)
     echo "root      : $ROOT"
     echo "env file  : $ENV_FILE $([ -f "$ENV_FILE" ] && echo '(found)' || echo '(MISSING)')"
@@ -203,13 +219,13 @@ ping)
 doctor)
     need_token
     [ -f "$JOB_CLIENT" ] || die "doctor: missing $JOB_CLIENT"
-    exec python3 "$JOB_CLIENT" doctor "$@"
+    exec "${PY[@]}" "$JOB_CLIENT" doctor "$@"
     ;;
 
 run)
     need_token
     [ -f "$JOB_CLIENT" ] || die "run: missing $JOB_CLIENT (delivery folder is incomplete)"
-    exec python3 "$JOB_CLIENT" run "$@"
+    exec "${PY[@]}" "$JOB_CLIENT" run "$@"
     ;;
 
 job)
@@ -218,15 +234,15 @@ job)
     [ $# -gt 0 ] || usage_die "job start|status|logs|result|cancel|list ..."
     sub="$1"; shift
     case "$sub" in
-    start) exec python3 "$JOB_CLIENT" run "$@" ;;
-    *)     exec python3 "$JOB_CLIENT" "$sub" "$@" ;;
+    start) exec "${PY[@]}" "$JOB_CLIENT" run "$@" ;;
+    *)     exec "${PY[@]}" "$JOB_CLIENT" "$sub" "$@" ;;
     esac
     ;;
 
 batch)
     need_token
     [ -f "$JOB_CLIENT" ] || die "batch: missing $JOB_CLIENT"
-    exec python3 "$JOB_CLIENT" batch "$@"
+    exec "${PY[@]}" "$JOB_CLIENT" batch "$@"
     ;;
 
 ps)
@@ -495,6 +511,12 @@ lanes)
     echo "shared/to_win    Linux writes   -> Windows reads"
     echo "shared/shared    both write     -> newest wins (deletions are not mirrored)"
     echo
+    if [ -d "$ROOT/example" ]; then
+        echo "example/         AI skill library (local assets, never overwritten)"
+        echo "  read first: example/README.md (rules) then example/SKILLS.md (index)"
+        ls -1 "$ROOT/example" 2>/dev/null | grep -v '^_' | grep -v '^README\.md$' | grep -v '^SKILLS\.md$' | sed 's/^/  /'
+        echo
+    fi
     for d in shared/from_win shared/to_win shared/shared; do
         echo "--- $d"
         ls -lt "$ROOT/$d" 2>/dev/null | sed -n '2,8p'

@@ -57,6 +57,7 @@ Linux wl ──► 127.0.0.1:18080 ══ SSH 隧道（Windows 发起）══�
 | `win/start-win.cmd` | 兼容诊断入口：`start-win.cmd console` 前台 |
 | `linux/wl` | Linux 命令行 |
 | `linux/install-linux.sh` | Linux 目录与权限初始化 |
+| `example/` | **给 AI 的技能库**：`example/README.md` 是总索引，每个子文件夹是一件已跑通过的技能 |
 | `tools/verify.ps1` / `tools/verify.sh` | 两端自检 |
 | `tools/build-runtime.ps1` | 重建 `win\runtime`（便携 Python + tkinter） |
 
@@ -105,6 +106,30 @@ powershell -ExecutionPolicy Bypass -File tools\build-runtime.ps1
 > `win\bridge.conf.example` 只是示例。真正的配置放在 `%USERPROFILE%\.winlinuxbridge`,
 > 因为 `win\` 目录会被 Linux 版本覆盖。
 
+### AI 技能库 `example/`
+
+Linux 交付目录下的 `example/` 是给 AI 代理沉淀经验的技能库：
+
+```
+~/WinLinuxBridge/example/
+├── README.md        产品文档：规则、拆分原则（随版本更新）
+├── SKILLS.md        技能清单（本地资产，永不覆盖）
+├── _template/       新建技能时复制它（不是技能内容）
+└── <skill>/         一个技能：README.md + 入口脚本
+```
+
+- AI 开工前先读 `README.md`（规则）、再读 `SKILLS.md`（清单），
+  最后只读命中技能的 `README.md`。
+- **一个技能只讲一件事**（一个工具 / 一个动作 / 一个平台）。既讲
+  "工具怎么用"又讲"业务流程"就拆成两个技能，用路径互相引用：
+  串口操作归 `omnicom-serial`，烧录参数归 `beken-flash`，各自不重复。
+- 每个技能 `README.md` 写六段：用途 / 前置条件 / 用法 / 判定标准 / 已知坑 / 验证。
+- **技能是本地资产**：不提交到仓库（`.gitignore` 已排除），安装与更新
+  **不会覆盖或删除** `SKILLS.md` 和已有技能目录；只有产品文档
+  `README.md` 与 `_template/` 会随版本刷新。
+- `tools/verify.sh` 只校验这三个种子文件；本地技能缺失或没写 README
+  只是提示，不算失败。
+
 ## 3. 常用命令
 
 ### Windows（图形界面）
@@ -141,8 +166,7 @@ wl job result <id> [--output summary|json|text]
 wl job cancel <id>              # 只杀该任务的进程树
 wl job list [--limit N] [--request-id ID]
 wl batch --file plan.json       # 多步 + 资源互斥
-wl doctor [--json]              # 版本/shell/超时/路径/任务统计
-```
+wl doctor [--json]              # 版本/shell/超时/路径/任务统计wl version [--json]             # 客户端与代理版本（不一致会提示）```
 
 三个超时的关系：
 
@@ -199,7 +223,20 @@ wl get <win 路径> [本地]       下载
 wl put <本地文件> [win 路径]   上传
 wl rm <win 路径> [--dir]
 wl lanes                       三车道结构
+wl version                     客户端 + 代理版本（不一致会提示）
 ```
+
+`wl run`（文本模式）**边跑边打印**：新输出会在命令执行中实时出现在终端，
+和本地执行一致。因此无限循环这类命令不会“卡住到超时”：
+
+```
+wl run --timeout 30 'while (1 -eq 1) { Get-Date -Format "HH:mm:ss"; Start-Sleep -Seconds 1 }'
+# 每秒一行；30 s 后代理杀进程树，状态 TIMEOUT / TIMEOUT_KILLED
+```
+
+- `--json` / `--output summary` 不流式：它们需要完整记录，只在结束后一次给出。
+- 流式输出保留 Windows 原始行尾 `\r\n`；在 Linux 上做文本比较先 `tr -d '\r'`。
+- 客户端断开或 Ctrl+C 不会杀 Windows 任务；用 `wl job status <id>` 继续跟。
 
 路径规则：`ls/get/put/rm` 的相对路径基于 Windows 的
 `%USERPROFILE%\WinLinuxBridge`；绝对路径必须落在 `%USERPROFILE%` 内，否则返回 403。
@@ -259,6 +296,50 @@ Get-Content "$env:USERPROFILE\.winlinuxbridge\logs\tunnel.log" -Tail 40
 | `scp` 每 30s 全量推 `shared/shared` | 不引入 rclone 等额外二进制 | 该目录只放中小文件；大文件走 `wl put/get` |
 | 首连 `plink` 报 host key | 主机指纹变化 | `install-win.ps1 -HostKey SHA256:...` |
 | 代理起不来 `cannot bind` | 端口被旧进程占用 | 任务管理器结束 `python.exe`（winbridge_agent），或改 `WL_AGENT_PORT` |
+
+### 延迟构成（本机实测）
+
+一次 `wl run` 的时间花在哪，决定了还能不能继续优化：
+
+| 环节 | 成本 | 说明 |
+| --- | --- | --- |
+| 请求往返 | ~4 ms | 服务端关闭 Nagle 并整段下发；客户端 `TCP_NODELAY` + 连接复用 |
+| 常驻解释器执行 | ~16 ms | 见下方"常驻 shell" |
+| 客户端 Python 启动 + 导入 | ~57 ms | 已用 `-S -B` 优化，剩余主要是标准库导入 |
+| `cmd.exe` / `powershell.exe` 冷启动 | 110 / 370 ms | **已消除**（预热在代理启动时完成） |
+
+实测结果（本机，`wl run` 端到端）：
+
+| 命令 | 优化前 | 现在 |
+| --- | --- | --- |
+| `wl ping` | ~70 ms | ~60 ms |
+| `wl run --shell cmd 'echo hi'` | ~375 ms | **~150 ms** |
+| `wl run 'Get-Date'` | ~700 ms | **~145 ms** |
+
+#### 常驻 shell（`WL_WARM_SHELLS`）
+
+Windows 上启动解释器比执行命令本身贵得多（cmd 110 ms、PowerShell 370 ms，
+连 `where.exe` 都要 190 ms）。因此代理在启动时拉起一个 cmd 与一个 PowerShell
+并**保持常驻**，命令通过 stdin 送进去执行：
+
+```
+cmd:        120 ms  ->  16 ms
+powershell: 390 ms  ->  1.5 ms
+```
+
+预热命令在代理启动时执行，所以**用户的第一个命令就已经变快**。
+
+正确性上做了这些取舍：
+
+| 场景 | 行为 |
+| --- | --- |
+| `exit` / `set` / `cd` | 每条命令仍以嵌套 `cmd /c` 执行，状态**不会**泄漏到下一条 |
+| 命令超过 `WL_WARM_LOCK_TIMEOUT` 仍未腾出 shell | 退回正常 spawn，不排队（否则"快"会变成"更慢"） |
+| 命令超时 | `taskkill /T` 杀**整个进程树**；只杀 shell 时子进程占住管道，2 秒超时要 29 秒才返回 |
+| 命令含 `%`（cmd） | 不走常驻路径：喂给 `cmd /K` 的文本按批处理解析，`%i`/`%var%` 语义不同 |
+| 自带 stdin / cwd / env / 显式 exe | 一律正常 spawn |
+
+关闭方式：设置环境变量 `WL_WARM_SHELLS=0`（代理启动时读取）。
 
 ## 7. 排障顺序
 

@@ -181,6 +181,43 @@ if (-not $SkipUpload) {
         $result = Invoke-WbProcess -FilePath $scp -Arguments $scpArgs -TimeoutSec 300
         if ($result.rc -ne 0) { Warn ('upload failed: ' + $item) } else { Ok ('uploaded ' + $item) }
     }
+    # example/ is the AI skill library: on the Linux side the agents create and
+    # maintain their own skills there. They are local environment knowledge, not
+    # product code, so an install or an update must never overwrite or delete
+    # them. Only the seed files are topped up, and per-file:
+    #   README.md      product doc   -> refreshed when it differs
+    #   _template/     product skeleton -> seeded when missing
+    #   SKILLS.md      local index   -> seeded when missing, NEVER overwritten
+    #   <skill>/...    local skills  -> never touched at all
+    $exampleSrc = Join-Path $root 'example'
+    if (Test-Path -LiteralPath $exampleSrc) {
+        $remoteExample = $remoteRoot + '/example'
+        $null = Invoke-WbRemote -Conf $conf -Command ("mkdir -p '" + $remoteExample + "/_template'")
+        $productFiles = @('README.md', '_template/README.md')
+        $localOnly = @('SKILLS.md')
+        foreach ($rel in $productFiles) {
+            $localFile = Join-Path $exampleSrc ($rel -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $localFile)) { continue }
+            $remoteFile = $remoteExample + '/' + $rel
+            $scpArgs = @('-p') + (Get-WbScpCommonArgs -Conf $conf) + @($localFile, ($target + ':' + $remoteFile))
+            $result = Invoke-WbProcess -FilePath $scp -Arguments $scpArgs -TimeoutSec 300
+            if ($result.rc -ne 0) { Warn ('upload failed: example/' + $rel) }
+        }
+        Ok ('example/: product doc and template refreshed')
+        foreach ($rel in $localOnly) {
+            $localFile = Join-Path $exampleSrc ($rel -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $localFile)) { continue }
+            $remoteFile = $remoteExample + '/' + $rel
+            $probe = Invoke-WbRemote -Conf $conf -Command ("test -f '" + $remoteFile + "' && echo PRESENT || echo ABSENT")
+            if ((($probe.out | Out-String)) -match 'PRESENT') {
+                Ok ('example/' + $rel + ': kept (local skill index, never overwritten)')
+                continue
+            }
+            $scpArgs = @('-p') + (Get-WbScpCommonArgs -Conf $conf) + @($localFile, ($target + ':' + $remoteFile))
+            $result = Invoke-WbProcess -FilePath $scp -Arguments $scpArgs -TimeoutSec 300
+            if ($result.rc -ne 0) { Warn ('upload failed: example/' + $rel) } else { Ok ('example/' + $rel + ': seeded') }
+        }
+    }
     foreach ($item in @('README.md', 'VERSION')) {
         $src = Join-Path $root $item
         if (-not (Test-Path -LiteralPath $src)) { continue }

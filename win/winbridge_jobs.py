@@ -59,6 +59,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -106,6 +107,16 @@ DURABLE_FIELDS = frozenset({
     "orphaned", "note", "cancel_note", "request_id", "timings",
 })
 
+# Which metadata writes are worth an fsync.
+#
+# Creating the job and flipping it to RUNNING are not: recovery reclassifies any
+# non-terminal record as LOST after a restart, so crash-durability there buys
+# nothing but costs ~30 ms per write on a typical Windows disk - three of them
+# dominated the latency of a 5 ms command. The *terminal* record (the outcome,
+# and the request_id -> job_id mapping that makes a retry safe) is still fsynced,
+# which is the part that must survive a crash.
+DURABLE_PHASES = frozenset({SUCCEEDED, FAILED, TIMEOUT, CANCELLED, LOST, SPAWN_ERROR})
+
 POWERSHELL_PREAMBLE = (
     "$ErrorActionPreference='Continue'\n"
     "$ProgressPreference='SilentlyContinue'\n"
@@ -148,20 +159,301 @@ def decode_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
+# --------------------------------------------------------------------------- #
+# warm shell: keep one interpreter resident instead of starting one per command
+# --------------------------------------------------------------------------- #
+# Starting an interpreter dominates the latency of a short command on Windows:
+# measured on a normal machine, cmd.exe costs ~110 ms and powershell.exe ~370 ms
+# before the command itself even runs, while the bridge around them is ~4 ms.
+#
+# The fix is to keep one shell of each kind alive and feed commands into it. The
+# measured effect is cmd 120 ms -> 16 ms and powershell 390 ms -> 1.5 ms, and -
+# importantly - it also covers the *first* command, because the warm-up command
+# run at startup is what pays the interpreter start.
+#
+# Every command is still executed as a nested `cmd /c` inside the warm shell, so
+# `exit`, `set`, `cd` and any other state cannot leak into the next call: the
+# child inherits nothing back.
+#
+# What the warm shell cannot do, and what happens then:
+#   * a command that reads stdin would swallow the next command  -> such jobs
+#     never use it (see WARM_INELIGIBLE_SHELLS / payload["stdin"])
+#   * a command that hangs blocks the shell forever              -> on timeout the
+#     shell is killed and rebuilt, and the job is reported TIMEOUT as usual
+#   * two commands at once would interleave their output          -> a per-shell
+#     lock serialises them, and a caller that cannot get the lock in time just
+#     runs the command normally instead of waiting
+WARM_SHELLS = ("cmd", "powershell")
+WARM_LOCK_TIMEOUT = 0.25
+WARM_ENABLED = (os.environ.get("WL_WARM_SHELLS") or "1").strip().lower() not in (
+    "0", "false", "no", "off")
+# A single command's output is streamed through one marker line; anything bigger
+# than this means the marker was never found and the shell must be rebuilt.
+WARM_MAX_OUTPUT = 64 * 1024 * 1024
+WARM_PROMPT = "[-wl-]"
+
+
+class _WarmShell:
+    """One long-lived cmd.exe or powershell.exe, driven over its stdin.
+
+    Protocol: append a command, then a `echo <tag>:%ERRORLEVEL%` marker line.
+    Readers stop at the marker, so nothing depends on prompt strings or timing
+    heuristics, and the exit code is the real one for that command.
+    """
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        self.proc = None
+        self.lock = threading.Lock()
+        self.started_at = 0.0
+        self.commands = 0
+
+    # -- lifecycle -------------------------------------------------------- #
+    def _spawn(self) -> None:
+        env = dict(os.environ)
+        if self.kind == "powershell":
+            exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                               "System32", "WindowsPowerShell", "v1.0",
+                               "powershell.exe")
+            argv = [exe, "-NoLogo", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-Command", "-"]
+            # An empty module path removes the profile/module scan from startup;
+            # only the built-in cmdlets this bridge needs remain available.
+            env["PSModulePath"] = ""
+        else:
+            env["PROMPT"] = WARM_PROMPT
+            argv = [os.environ.get("COMSPEC", "cmd.exe"), "/Q", "/D", "/K"]
+        self.proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, bufsize=0, env=env,
+            creationflags=CREATE_NO_WINDOW)
+        if self.kind != "powershell":
+            self.proc.stdin.write(
+                ("@echo off\r\nprompt %s\r\n" % WARM_PROMPT).encode("mbcs", "replace"))
+            self.proc.stdin.flush()
+        self.started_at = time.monotonic()
+        self.commands = 0
+
+    def ensure(self) -> bool:
+        """Starts the shell (and warms the interpreter) if needed.
+
+        Called both at boot and (rarely) from inside a running command, so it
+        must never take `self.lock` itself: `_run_locked` already holds it, and
+        re-acquiring would deadlock until the lock timeout. The warm-up goes
+        through `_run_locked` for the same reason.
+        """
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        try:
+            self._spawn()
+        except OSError:
+            log.exception("warm %s: cannot start", self.kind)
+            self.proc = None
+            return False
+        # The first command pays the interpreter start, so pay it here at agent
+        # boot rather than in a user's request. The warm-up must be a command
+        # that cannot terminate the shell: `exit` in a `cmd /K` shell closes it,
+        # which would leave a dead process behind every restart.
+        warm_cmd = "ver >nul" if self.kind != "powershell" else "Out-Null"
+        try:
+            probe = self._run_locked(warm_cmd, 60.0, None)
+            if probe.get("error") or self.proc is None or self.proc.poll() is not None:
+                log.warning("warm %s: warm-up left the shell unusable (%s)",
+                            self.kind, probe.get("error") or "exited")
+                self.kill()
+                return False
+        except Exception:
+            log.exception("warm %s: warm-up failed", self.kind)
+            self.kill()
+            return False
+        return True
+
+    def kill(self) -> None:
+        """Kills the shell AND its children, then releases the pipes.
+
+        `Popen.kill()` only signals the shell itself. A command running inside it
+        (`ping`, a flash tool, ...) keeps the inherited stdout handle open, so a
+        reader blocked on that pipe would stay blocked until the grandchild exits
+        on its own - that is how a 2 s timeout turned into a 29 s wait. taskkill
+        /T is what actually tears the tree down.
+        """
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        if proc.poll() is None and os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True, timeout=15,
+                    creationflags=CREATE_NO_WINDOW)
+            except Exception:
+                pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        with self.lock:
+            self.kill()
+
+    # -- execution -------------------------------------------------------- #
+    def run(self, command: str, timeout: float, on_line=None) -> dict:
+        """Runs one command and returns {out, code, timed_out}.
+
+        `on_line(text)` is called for every output line as it arrives, so the
+        caller can stream to disk. Without it the output would only be visible
+        once the command finished, which would silently break `wl run`'s live
+        output for every warm-path command.
+
+        A long command holds the shell, so a caller that cannot get it quickly
+        is told to use the normal path instead of queueing behind a 10 minute
+        flash. Waiting would turn "fast" into "slower than before".
+        """
+        if not self.lock.acquire(timeout=WARM_LOCK_TIMEOUT):
+            return {"out": "", "code": None, "timed_out": False,
+                    "error": "warm shell busy"}
+        try:
+            return self._run_locked(command, timeout, on_line)
+        finally:
+            self.lock.release()
+
+    def _run_locked(self, command: str, timeout: float, on_line=None) -> dict:
+        if self.proc is None or self.proc.poll() is not None:
+            # _spawn + the warm-up command, without re-entering ensure() (which
+            # would call back into here and never terminate).
+            try:
+                self._spawn()
+            except OSError:
+                log.exception("warm %s: cannot start", self.kind)
+                self.proc = None
+                return {"out": "", "code": None, "timed_out": False,
+                        "error": "warm shell unavailable"}
+        tag = "WLX" + uuid.uuid4().hex[:12]
+        chunk = b""
+        if self.kind == "powershell":
+            # $LASTEXITCODE only tracks the last native program, so it is
+            # cleared first and the failure flag is reported separately. A
+            # terminating error must become a non-zero exit code, otherwise
+            # a failed script would look like success.
+            script = (
+                "$global:LASTEXITCODE = 0\r\n"
+                "$wlxok = $true\r\n"
+                "try { %s } catch { "
+                "[Console]::Error.WriteLine(\"[winbridge] \" + $_.Exception.Message); "
+                "$wlxok = $false }\r\n"
+                "if ($wlxok) { "
+                "if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { "
+                "Write-Output (\"%s:\" + $LASTEXITCODE) } else { Write-Output \"%s:0\" } "
+                "} else { Write-Output \"%s:1\" }\r\n"
+                % (command, tag, tag, tag))
+            chunk = script.encode("utf-8", "replace")
+        else:
+            script = "%s\r\necho %s:%%ERRORLEVEL%%\r\n" % (command, tag)
+            chunk = script.encode("mbcs", "replace")
+
+        lines = []
+        state = {"code": None, "eof": False, "overflow": False}
+        done = threading.Event()
+
+        def reader():
+            buf = b""
+            total = 0
+            while True:
+                try:
+                    piece = self.proc.stdout.read(1)
+                except (OSError, ValueError):
+                    state["eof"] = True
+                    break
+                if not piece:
+                    state["eof"] = True
+                    break
+                buf += piece
+                total += 1
+                if total > WARM_MAX_OUTPUT:
+                    state["overflow"] = True
+                    break
+                if b"\n" not in buf:
+                    continue
+                line, _, buf = buf.partition(b"\n")
+                text = decode_bytes(line).rstrip("\r\n")
+                if text.startswith(WARM_PROMPT):
+                    text = text[len(WARM_PROMPT):]
+                if text.startswith(tag + ":"):
+                    value = text[len(tag) + 1:].strip()
+                    state["code"] = int(value) if value.lstrip("-").isdigit() else None
+                    break
+                lines.append(text)
+                if on_line is not None:
+                    try:
+                        on_line(text)
+                    except Exception:
+                        pass
+            # Signal completion on every exit path (marker, EOF, overflow,
+            # error). Without this the caller would always wait out the timeout.
+            done.set()
+
+        threading.Thread(target=reader, name="warm-" + self.kind,
+                         daemon=True).start()
+        try:
+            self.proc.stdin.write(chunk)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            done.set()
+            self.kill()
+            return {"out": "", "code": None, "timed_out": False,
+                    "error": "warm shell died while writing"}
+        finished = done.wait(timeout)
+        self.commands += 1
+        if not finished or state["eof"] or state["overflow"]:
+            # A hung or crashed shell can never be reused: its stream is
+            # mid-command and the next marker would be out of sync.
+            self.kill()
+            return {
+                "out": "\n".join(lines),
+                "code": state["code"],
+                "timed_out": not finished,
+                "error": "" if finished else "warm shell timeout",
+            }
+        return {"out": "\n".join(lines), "code": state["code"],
+                "timed_out": False, "error": ""}
+
+
+
 def _atomic_write_json(path: str, obj: dict, durable: bool = True) -> None:
     """Atomic replace. `durable=False` skips fsync (heartbeat merges).
 
     The rename is atomic either way, so a reader never sees a half written
     file; skipping fsync only gives up crash-durability of that one update,
     which is exactly what a heartbeat does not need.
+
+    The temporary name is unique per call: with writes moved off the global
+    lock, two updates to the same job can overlap, and a shared "job.json.tmp"
+    would let the slower writer publish a stale snapshot.
     """
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(obj, fh, ensure_ascii=False, indent=1)
-        fh.flush()
-        if durable:
-            os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".wlmeta-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=1)
+            fh.flush()
+            if durable:
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_json(path: str) -> dict:
@@ -197,6 +489,25 @@ def _file_bytes(path: str) -> int:
         return os.path.getsize(path)
     except OSError:
         return 0
+
+
+def _size_and_sha(path: str) -> tuple:
+    """Returns (bytes, sha256) with ONE read of the file."""
+    if not os.path.isfile(path):
+        return 0, ""
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                digest.update(chunk)
+    except OSError:
+        return _file_bytes(path), ""
+    return total, digest.hexdigest()
 
 
 class _Capture:
@@ -353,6 +664,18 @@ class JobManager:
         self._timings = {}
         self._write_ms = {}
         self._t_created = {}
+        # Monotonic sequence per job, so a slow disk write can never publish an
+        # older snapshot after a newer one (which would roll a finished job back
+        # to RUNNING on disk).
+        self._seq = {}
+        self._written_seq = {}
+        # request_id -> job_id, populated on first lookup. The mapping is
+        # immutable once written, so this cache can never go stale.
+        self._requests = {}
+        # Mappings not yet on disk; drained by the flusher.
+        self._pending_requests = {}
+        # Resident interpreters, started by warm_up() at agent boot.
+        self._warm = {}
         self._closing = False
         self._close_event = threading.Event()
         self._flush_event = threading.Event()
@@ -379,13 +702,30 @@ class JobManager:
                 meta = self._meta.get(job_id)
                 if meta is not None:
                     self._store_meta(job_id, meta, durable=False)
-            return len(pending)
+            # Persist request_id mappings outside the lock as well: writing them
+            # inline in start() put a disk write on every `wl run`.
+            reqs = list(self._pending_requests.items())
+            self._pending_requests.clear()
+        for request_id, job_id in reqs:
+            try:
+                _atomic_write_json(self._request_path(request_id),
+                                   {"job_id": job_id}, durable=False)
+            except OSError:
+                with self._lock:
+                    self._pending_requests.setdefault(request_id, job_id)
+        return len(pending)
 
     def request_flush(self) -> None:
         self._flush_event.set()
 
     def close(self) -> None:
         self._closing = True
+        for shell in list(self._warm.values()):
+            try:
+                shell.shutdown()
+            except Exception:
+                pass
+        self._warm.clear()
         self._close_event.set()
         self._flush_event.set()
         self._flusher.join()
@@ -401,14 +741,37 @@ class JobManager:
             return dict(meta or {})
 
     def _store_meta(self, job_id: str, meta: dict, durable: bool) -> None:
+        """Writes one job record to disk without holding the manager lock.
+
+        The disk write is the slowest step of a short job (~30 ms with fsync,
+        ~1 ms without), so keeping `self._lock` around it serialised every
+        concurrent status query behind it. Memory is the source of truth and is
+        updated by the caller; this method only publishes a snapshot.
+
+        Two writes for the same job can overlap, so each one carries a sequence
+        number and a stale write is dropped instead of replacing a newer state
+        on disk (a finished job must never revert to RUNNING).
+        """
         with self._lock:
-            started = now_ms()
-            try:
-                _atomic_write_json(self._meta_path(job_id), meta, durable=durable)
-                self._meta[job_id] = meta
-                self._dirty.discard(job_id)
-            finally:
-                self._write_ms[job_id] = self._write_ms.get(job_id, 0.0) + now_ms() - started
+            seq = self._seq.get(job_id, 0) + 1
+            self._seq[job_id] = seq
+        snapshot = dict(meta)
+        started = now_ms()
+        try:
+            if self._written_seq.get(job_id, 0) > seq:
+                return
+            _atomic_write_json(self._meta_path(job_id), snapshot, durable=durable)
+            with self._lock:
+                if seq > self._written_seq.get(job_id, 0):
+                    self._written_seq[job_id] = seq
+        finally:
+            with self._lock:
+                # Clear the dirty flag only when nothing changed while writing;
+                # a newer mutation must still be flushed.
+                if self._meta.get(job_id) == snapshot:
+                    self._dirty.discard(job_id)
+                self._write_ms[job_id] = (self._write_ms.get(job_id, 0.0)
+                                          + now_ms() - started)
 
     def _timing(self, job_id: str, key: str, value: float) -> None:
         with self._lock:
@@ -572,11 +935,24 @@ class JobManager:
             "timeout_hit": False,
             "agent_version": VERSION_OF_AGENT,
         }
-        self._store_meta(job_id, meta, durable=True)
+        # Publish in memory and let the flusher merge it to disk. Writing here
+        # would add a temp-file create + rename (~30 ms on Windows, mostly AV
+        # scanning) to every job and protect nothing: a crash before the
+        # terminal record leaves a job that recovery reclassifies as LOST
+        # anyway. The dirty mark still bounds the on-disk lag by META_FLUSH_S.
         with self._lock:
             self._meta[job_id] = meta
+            self._dirty.add(job_id)
+        self._flush_event.set()
         if request_id:
-            _atomic_write_json(self._request_path(request_id), {"job_id": job_id})
+            # Register the mapping in memory first, then persist it off the hot
+            # path. `wl run` always sends a request_id, and a recursive disk
+            # write here added work to every single call; the in-memory map is
+            # what dedupe actually consults.
+            with self._lock:
+                self._requests[request_id] = job_id
+            self._pending_requests[request_id] = job_id
+            self._flush_event.set()
 
         self._timings[job_id] = {
             "request_parse_ms": round(max(0.0, t_entry - recv_ms), 3) if recv_ms else 0.0,
@@ -595,7 +971,8 @@ class JobManager:
         self._stop_flags[job_id] = threading.Event()
         runner = threading.Thread(
             target=self._run_job,
-            args=(job_id, argv, cwd, env, timeout, resource, temp_path, payload),
+            args=(job_id, argv, cwd, env, timeout, resource, temp_path, payload,
+                  shell_label),
             name="job-" + job_id,
             daemon=True,
         )
@@ -631,18 +1008,142 @@ class JobManager:
             "detail": detail,
             "agent_version": VERSION_OF_AGENT,
         }
-        self._store_meta(job_id, meta, durable=True)
+        self._store_meta(job_id, meta, durable=False)
         with self._lock:
             self._meta[job_id] = meta
         if request_id:
-            _atomic_write_json(self._request_path(request_id), {"job_id": job_id})
+            _atomic_write_json(self._request_path(request_id), {"job_id": job_id},
+                               durable=False)
         info = self.status(job_id, wait=0.0)
         info["deduplicated"] = False
         return info
 
+    # -- warm shell -------------------------------------------------------- #
+    def _warm_shell(self, kind: str) -> _WarmShell:
+        with self._lock:
+            shell = self._warm.get(kind)
+            if shell is None:
+                shell = _WarmShell(kind)
+                self._warm[kind] = shell
+            return shell
+
+    def warm_up(self) -> None:
+        """Pre-spawns and primes every warm shell. Called from agent startup.
+
+        This is what moves the interpreter start out of the user's first command:
+        the warm-up command run here costs ~120 ms (cmd) or ~370 ms (powershell)
+        once, in the background, instead of on every request.
+        """
+        if not WARM_ENABLED:
+            return
+        for kind in WARM_SHELLS:
+            try:
+                self._warm_shell(kind).ensure()
+                log.info("warm %s shell ready", kind)
+            except Exception:
+                log.exception("warm %s shell failed to start", kind)
+
+    def _warm_eligible(self, shell_label: str, payload: dict, argv) -> bool:
+        """True when this job can be fed to a warm shell instead of spawning.
+
+        Deliberately conservative. Anything that needs its own stdin, its own
+        cwd/env, or a non-shell launcher takes the normal path, because the warm
+        shell cannot isolate those.
+        """
+        if not WARM_ENABLED or shell_label not in WARM_SHELLS:
+            return False
+        if payload.get("stdin") is not None:
+            return False
+        if payload.get("cwd") or payload.get("env"):
+            return False
+        if payload.get("exe"):
+            return False
+        command = payload.get("cmd")
+        if not isinstance(command, str):
+            return False
+        if shell_label == "cmd" and "%" in command:
+            # Text written to a cmd /K shell is read as a batch file, where `%i`
+            # is a FOR variable and `%var%` is expanded at parse time. A command
+            # containing `%` therefore behaves differently than through cmd /c,
+            # so it must take the spawn path where semantics are unchanged.
+            return False
+        return True
+
+    def _run_warm(self, job_id: str, shell_label: str, payload: dict,
+                  timeout: float, out_cap, err_cap) -> bool:
+        """Runs the job through the warm shell. False means "use the normal path"."""
+        shell = self._warm_shell(shell_label)
+        try:
+            ready = shell.ensure()
+        except Exception:
+            log.exception("warm shell unavailable")
+            return False
+        if not ready:
+            return False
+
+        # Nested `cmd /c` (or a plain script block for powershell) is what keeps
+        # `exit`, `set`, `cd` and friends from leaking into the next command.
+        # The command text is passed through untouched: it already went through
+        # cmd's own parsing once, and re-quoting here broke any command that
+        # contained a quote, a pipe or a redirect.
+        command = payload.get("cmd") or ""
+        if shell_label == "cmd":
+            wrapped = "cmd /c " + command
+        else:
+            wrapped = command
+
+        # Stream each line straight to the capture file as it arrives. The job
+        # engine and `wl run` both read that file, so deferring the write until
+        # the command ended would make live output look batched - exactly the
+        # regression this callback exists to prevent.
+        written = {"bytes": 0, "capped": False}
+
+        def emit(line):
+            if written["capped"]:
+                return
+            if written["bytes"] >= MAX_CAPTURE_BYTES:
+                written["capped"] = True
+                return
+            try:
+                out_cap.fh.write((line + "\n").encode("utf-8", "replace"))
+                out_cap.flush()
+                written["bytes"] += len(line) + 1
+            except (OSError, ValueError):
+                written["capped"] = True
+
+        run_started = now_ms()
+        self._timing(job_id, "process_spawn_ms", 0.0)
+        result = shell.run(wrapped, timeout, on_line=emit)
+        elapsed = now_ms() - run_started
+        self._timing(job_id, "process_run_ms", elapsed)
+        self._timing(job_id, "warm_shell", 1.0)
+
+        # Neither condition may be reported as a job result: the command never
+        # ran. Return False so the caller takes the normal spawn path, which is
+        # both correct and (for a busy shell) still faster than waiting.
+        failure = result.get("error") or ""
+        if failure in ("warm shell unavailable", "warm shell busy"):
+            return False
+
+        if result.get("timed_out"):
+            self._finish(job_id, TIMEOUT, None, "TIMEOUT_KILLED",
+                         detail="execution timeout after %gs" % timeout,
+                         out=out_cap, err=err_cap, extra={"timeout_hit": True})
+            return True
+
+        code = result.get("code")
+        if code is None:
+            code = 0
+        self._finish(job_id, SUCCEEDED if code == 0 else FAILED, code,
+                     "" if code == 0 else "PROCESS_EXIT_NONZERO",
+                     detail=result.get("error") or "", out=out_cap, err=err_cap,
+                     detect_from=run_started)
+        return True
+
     # -- execution --------------------------------------------------------- #
     def _run_job(self, job_id: str, argv: list | str, cwd: str, env: dict,
-                 timeout: float, resource: str, temp_path: str, payload: dict) -> None:
+                 timeout: float, resource: str, temp_path: str, payload: dict,
+                 shell_label: str = "") -> None:
         out_cap = _Capture(self._stdout_path(job_id))
         err_cap = _Capture(self._stderr_path(job_id))
         proc = None
@@ -665,6 +1166,18 @@ class JobManager:
             else:
                 self._timing(job_id, "queue_wait_ms", now_ms() - self._created_ms(job_id))
                 self._patch(job_id, state=RUNNING, started_at=now_iso(), last_activity=now_iso())
+
+            # Fast path: a plain shell command runs inside the resident
+            # interpreter, which is 8-25x faster than starting one (see
+            # _WarmShell). Everything it cannot isolate falls through to the
+            # normal spawn below.
+            if self._warm_eligible(shell_label, payload, argv):
+                try:
+                    if self._run_warm(job_id, shell_label, payload, timeout,
+                                      out_cap, err_cap):
+                        return
+                except Exception:
+                    log.exception("warm path failed for %s; falling back", job_id)
 
             stdin_data = payload.get("stdin")
             stdin_fh = subprocess.DEVNULL
@@ -819,6 +1332,11 @@ class JobManager:
         if detect_from:
             timings["completion_detect_ms"] = round(max(0.0, t0 - detect_from), 3)
         timings["total_ms"] = round(max(0.0, t0 - self._created_ms(job_id)), 3)
+        # One pass over each file: size and digest come from the same read. The
+        # summary path used to hash both streams again, so a short command paid
+        # twice for I/O it had already done here.
+        stdout_bytes, stdout_sha = _size_and_sha(stdout_path)
+        stderr_bytes, stderr_sha = _size_and_sha(stderr_path)
         patch = {
             "state": state,
             "exit_code": exit_code,
@@ -826,10 +1344,10 @@ class JobManager:
             "detail": detail or "",
             "finished_at": now_iso(),
             "last_activity": now_iso(),
-            "stdout_bytes": _file_bytes(stdout_path),
-            "stderr_bytes": _file_bytes(stderr_path),
-            "stdout_sha256": _sha256_file(stdout_path),
-            "stderr_sha256": _sha256_file(stderr_path),
+            "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes,
+            "stdout_sha256": stdout_sha,
+            "stderr_sha256": stderr_sha,
             "stdout_truncated": bool(out.truncated) if out is not None else False,
             "stderr_truncated": bool(err.truncated) if err is not None else False,
             "stdout_path": stdout_path,
@@ -865,19 +1383,32 @@ class JobManager:
                 if not meta:
                     return
             meta.update(fields)
-            must_write = any(key in DURABLE_FIELDS for key in fields)
+            # Only the terminal record is written synchronously. A non-terminal
+            # patch stays in memory and is merged by the flusher: on Windows,
+            # creating the temp file alone costs ~30 ms (AV scanning), and a
+            # short command would otherwise pay that 3-4 times. Recovery does
+            # not need those intermediate snapshots - a QUEUED/RUNNING record
+            # whose process is gone is reclassified as LOST anyway.
+            is_terminal = meta.get("state") in TERMINAL_STATES
+            must_write = is_terminal
             if durable is not None:
                 must_write = bool(durable) or must_write
             self._meta[job_id] = meta
-            if must_write:
-                self._store_meta(job_id, meta, durable=True)
+            snapshot = dict(meta) if must_write else None
+            if not must_write:
+                self._dirty.add(job_id)
+                self._flush_event.set()
+        if snapshot is not None:
+            # The disk write happens outside the lock: it is the slow part and
+            # must not serialise status queries or the runner. Waiters are woken
+            # only afterwards, so "state says terminal" and "job.json says
+            # terminal" never disagree.
+            self._store_meta(job_id, snapshot, durable=True)
+            with self._cond:
                 # Only a change that carries meaning wakes the waiters. A
                 # heartbeat must not wake every long poll (that would turn
                 # notifications back into polling).
                 self._cond.notify_all()
-            else:
-                self._dirty.add(job_id)
-                self._flush_event.set()
 
     def _acquire_resource(self, key: str):
         with self._lock:
@@ -953,9 +1484,21 @@ class JobManager:
 
     # -- queries ----------------------------------------------------------- #
     def _lookup_request(self, request_id: str) -> str:
+        """Maps a request_id to its job, from memory when possible.
+
+        Every `wl run` carries a request_id, so this runs on the hot path. The
+        answer for an id never changes (it is written once, before the job
+        starts), so caching it removes two disk touches per invocation.
+        """
+        with self._lock:
+            cached = self._requests.get(request_id)
+        if cached is not None:
+            return cached if os.path.isdir(self.job_dir(cached)) else ""
         data = _read_json(self._request_path(request_id))
         job_id = str(data.get("job_id") or "")
         if job_id and os.path.isdir(self.job_dir(job_id)):
+            with self._lock:
+                self._requests[request_id] = job_id
             return job_id
         return ""
 
@@ -1040,11 +1583,52 @@ class JobManager:
                 remaining = deadline - mono()
                 if remaining <= 0:
                     break
-                self._cond.wait(remaining)
+                # Bounded re-check: the terminal snapshot is published outside
+                # the lock, so its notification can land between the state check
+                # and the wait. Waking every 20 ms closes that race cheaply - a
+                # short command still returns in this loop, not after a timeout.
+                self._cond.wait(min(remaining, 0.02))
                 meta = self._meta.get(job_id) or meta
         info = self._render(job_id, meta)
         info["waited_ms"] = round(window * 1000.0, 1) if info.get("state") not in TERMINAL_STATES else 0.0
         return info
+
+    def follow(self, job_id: str, cursors: dict, wait: float = 0.0,
+               max_bytes: int = 65536) -> dict:
+        """Returns new output plus the current state, waiting only if idle.
+
+        `cursors` maps stream name -> byte offset. The call returns as soon as
+        either stream has grown or the job reached a terminal state, so the
+        client never has to sit through a fixed polling interval - that interval
+        was what made evenly spaced output appear to stutter.
+
+        Waiting is done on the condition variable with a short cap: output growth
+        happens in the runner thread and cannot signal the condition directly,
+        so a bounded re-check is what turns "grew" into a prompt return.
+        """
+        window = max(0.0, min(float(wait or 0), 120.0))
+        deadline = mono() + window
+        while True:
+            data = {"job_id": job_id}
+            grew = False
+            for stream in ("stdout", "stderr"):
+                info = self.read_log(job_id, stream,
+                                     cursors.get(stream, 0), max_bytes)
+                data[stream] = info
+                if info.get("text") or info.get("reset"):
+                    grew = True
+            info = self.status(job_id, 0.0)
+            data["state"] = info.get("state")
+            data["exit_code"] = info.get("exit_code")
+            data["error_code"] = info.get("error_code")
+            data["terminal"] = info.get("state") in TERMINAL_STATES
+
+            remaining = deadline - mono()
+            if grew or data["terminal"] or remaining <= 0:
+                return data
+            # Nothing new: sleep briefly and re-check. 20 ms keeps the observed
+            # latency well under a tick without busy-waiting the CPU.
+            time.sleep(min(0.02, remaining))
 
     def read_log(self, job_id: str, which: str = "stdout", since: int = 0,
                  max_bytes: int = 65536) -> dict:
@@ -1079,9 +1663,13 @@ class JobManager:
                     tail: int = SUMMARY_TAIL) -> dict:
         started = now_ms()
         info = self.status(job_id, wait=0.0)
-        info["stdout"] = _summarize(self._stdout_path(job_id), head, tail)
-        info["stderr"] = _summarize(self._stderr_path(job_id), head, tail)
+        # Reuse the digests recorded at completion: hashing a 32 MB log again on
+        # every result fetch was the most expensive part of a finished job.
         for stream in ("stdout", "stderr"):
+            info[stream] = _summarize(
+                self._stdout_path(job_id) if stream == "stdout"
+                else self._stderr_path(job_id),
+                head, tail, sha256=info.get(stream + "_sha256") or None)
             captured = bool(info.get(stream + "_truncated"))
             info[stream]["capture_truncated"] = captured
             info[stream]["truncated"] = info[stream]["truncated"] or captured
@@ -1139,12 +1727,17 @@ class JobManager:
         }
 
 
-def _summarize(path: str, head: int, tail: int) -> dict:
-    """Head + tail + metadata, so a huge output never floods a context."""
+def _summarize(path: str, head: int, tail: int, sha256: str = None) -> dict:
+    """Head + tail + metadata, so a huge output never floods a context.
+
+    `sha256` may be passed in when the caller already computed it (the terminal
+    record does), which avoids hashing a large log a second time on every
+    `wl run`.
+    """
     total = _file_bytes(path)
     if total == 0:
         return {"text": "", "bytes": 0, "lines": 0, "omitted_bytes": 0,
-                "truncated": False, "sha256": "", "path": path}
+                "truncated": False, "sha256": sha256 or "", "path": path}
     head_bytes = b""
     tail_bytes = b""
     raw_head = b""
@@ -1168,7 +1761,7 @@ def _summarize(path: str, head: int, tail: int) -> dict:
         "lines": text.count("\n") + (0 if text.endswith("\n") or not text else 1),
         "omitted_bytes": omitted,
         "truncated": omitted > 0,
-        "sha256": _sha256_file(path),
+        "sha256": sha256 if sha256 is not None else _sha256_file(path),
         "path": path,
     }
 

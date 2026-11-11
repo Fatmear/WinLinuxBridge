@@ -122,12 +122,60 @@ class OutputTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def setUp(self):
+        # The client keeps one keep-alive socket per process. Between tests that
+        # socket would be a fake from the previous test, so drop it first.
+        client._drop_connection()
+
+    def tearDown(self):
+        client._drop_connection()
+
     def run_client(self, argv, responder):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(client, "api", side_effect=responder), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = client.main(argv)
         return rc, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def fake_agent(payload, status=200):
+        """A stand-in raw socket returning one canned HTTP/1.1 response.
+
+        The client speaks HTTP over a bare socket (importing http.client cost
+        ~48 ms of a ~60 ms startup), so the transport is stubbed there.
+        """
+        body = json.dumps(payload).encode("utf-8")
+        head = ("HTTP/1.1 %d X\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: %d\r\n"
+                "\r\n" % (status, len(body))).encode("latin-1")
+        raw = head + body
+
+        class _FakeSock:
+            """Enough of a socket for the client's raw HTTP transport."""
+
+            def makefile(self, mode="rb"):
+                # A fresh stream per connection: the client keeps its socket and
+                # drops it after each response, and a shared stream would be
+                # empty on the second request.
+                return io.BytesIO(raw)
+
+            def sendall(self, data):
+                return None
+
+            def settimeout(self, value):
+                return None
+
+            def setsockopt(self, *args):
+                return None
+
+            def recv(self, *args, **kwargs):
+                raise BlockingIOError("no pending data")
+
+            def close(self):
+                return None
+
+        return _FakeSock()
 
     def test_structured_none_preserves_arguments(self):
         command = [r"C:\Program Files\tool.exe", 'a "quoted" b', "&|<>^%", ""]
@@ -190,15 +238,30 @@ class ClientTests(unittest.TestCase):
             clock[0] += 3.0
             return {"job_id": "j-test", "state": "RUNNING"}
 
-        def wait_for(job_id, deadline):
+        def stream_job(job_id, deadline, mode):
             deadlines.append(deadline)
             return {"state": "RUNNING"}
 
         with mock.patch.object(client.time, "monotonic", side_effect=lambda: clock[0]), \
-                mock.patch.object(client, "wait_for", side_effect=wait_for):
+                mock.patch.object(client, "stream_job", side_effect=stream_job):
             rc, _, _ = self.run_client(["run", "--wait", "3", "sleep"], responder)
         self.assertEqual(rc, 124)
         self.assertEqual(deadlines, [13.0])
+
+    def test_json_mode_waits_without_streaming(self):
+        """json/summary need the final record, so they must not stream text."""
+        used = []
+
+        with mock.patch.object(client, "stream_job",
+                               side_effect=lambda *a: used.append("stream")), \
+                mock.patch.object(client, "wait_for",
+                                  side_effect=lambda *a: used.append("wait") or
+                                  {"state": "RUNNING"}):
+            rc, _, _ = self.run_client(
+                ["run", "--json", "echo"],
+                lambda *a, **k: {"job_id": "j-test", "state": "RUNNING"})
+        self.assertEqual(rc, 124)
+        self.assertEqual(used, ["wait"])
 
     def test_poll_request_respects_remaining_budget(self):
         with mock.patch.object(client.time, "monotonic", side_effect=[10.0, 11.0]), \
@@ -220,7 +283,10 @@ class ClientTests(unittest.TestCase):
                 return {"job_id": "j-test"}
             raise client.TransportError("connection lost")
 
-        with mock.patch.object(client, "wait_for", return_value={"state": "SUCCEEDED"}):
+        with mock.patch.object(client, "wait_for", return_value={"state": "SUCCEEDED"}), \
+                mock.patch.object(client, "stream_job",
+                                  return_value={"state": "SUCCEEDED"}), \
+                mock.patch.object(client, "render_tail"):
             rc, out, _ = self.run_client(["run", "--json", "echo"], responder)
         self.assertEqual(rc, 125)
         self.assertEqual(json.loads(out)["job_id"], "j-test")
@@ -277,19 +343,26 @@ class ClientTests(unittest.TestCase):
     def test_api_rejects_error_envelopes(self):
         for data in ({"error": "serial unavailable"}, {"ok": False}, [], None):
             with self.subTest(data=data):
-                response = mock.MagicMock()
-                response.__enter__.return_value.read.return_value = json.dumps(data).encode()
                 with mock.patch.object(client, "TOKEN", "test-token"), \
-                        mock.patch.object(client.urllib.request, "urlopen", return_value=response):
+                        mock.patch.object(client.socket, "create_connection",
+                                          return_value=self.fake_agent(data)):
                     with self.assertRaises(client.TransportError):
                         client.api("/job/start", {})
 
+    def test_api_reports_http_error_status(self):
+        with mock.patch.object(client, "TOKEN", "test-token"), \
+                mock.patch.object(client.socket, "create_connection",
+                                  return_value=self.fake_agent(
+                                      {"detail": "token mismatch"}, status=401)):
+            with self.assertRaises(client.TransportError) as caught:
+                client.api("/job/start", {})
+        self.assertIn("token mismatch", str(caught.exception))
+
     def test_api_does_not_interpret_vendor_stdout_as_bridge_error(self):
         data = {"state": "SUCCEEDED", "stdout": {"text": '{"ok": false, "error": "device"}'}}
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(data).encode()
         with mock.patch.object(client, "TOKEN", "test-token"), \
-                mock.patch.object(client.urllib.request, "urlopen", return_value=response):
+                mock.patch.object(client.socket, "create_connection",
+                                  return_value=self.fake_agent(data)):
             self.assertEqual(client.api("/job/result", {}), data)
 
 
@@ -365,8 +438,21 @@ class WindowsExecutionTests(unittest.TestCase):
                     self.assertEqual(result["stdout"]["bytes"], 64)
                     self.assertTrue(result["stdout"]["capture_truncated"])
                     self.assertEqual(result["stdout"]["omitted_bytes"], 0)
-                    with open(manager._meta_path(job_id), encoding="utf-8") as fh:
-                        self.assertTrue(json.load(fh)["stdout_truncated"])
+                    # The terminal record is published outside the manager lock,
+                    # so the file can trail the in-memory state by a moment.
+                    # Durability is still guaranteed: give it a bounded grace
+                    # period rather than reading the file mid-write.
+                    on_disk = {}
+                    deadline_disk = time.monotonic() + 5
+                    while time.monotonic() < deadline_disk:
+                        try:
+                            with open(manager._meta_path(job_id),
+                                      encoding="utf-8") as fh:
+                                on_disk = json.load(fh)
+                            break
+                        except (OSError, ValueError):
+                            time.sleep(0.02)
+                    self.assertTrue(on_disk.get("stdout_truncated"), on_disk)
             finally:
                 # Terminal metadata is published just before worker handles close.
                 deadline = time.monotonic() + 5

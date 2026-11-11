@@ -33,8 +33,6 @@ import os
 import socket
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
 
 EXIT_OK = 0
@@ -63,6 +61,12 @@ WAIT_MARGIN = env_float("WL_WAIT_MARGIN", 30.0)
 STATUS_WAIT = env_float("WL_STATUS_WAIT", 15.0)
 # "submit and wait" for short commands: one round trip instead of three.
 START_WAIT = env_float("WL_START_WAIT", 8.0)
+# In text mode the same window is used for a different trade-off: a command that
+# finishes inside it comes back complete in one round trip, but a longer one has
+# its output held back until the window expires. Keeping this short is what makes
+# `wl run` print live - a 3 s command starts streaming after 1 s instead of
+# appearing all at once at the end.
+START_WAIT_TEXT = env_float("WL_START_WAIT_TEXT", 1.0)
 PORT = int(os.environ.get("WL_AGENT_PORT") or 18080)
 TOKEN = (os.environ.get("WL_AGENT_TOKEN") or "").strip()
 
@@ -73,41 +77,141 @@ class TransportError(Exception):
         self.code = code
 
 
+class StopStreaming(Exception):
+    """Raised when the local reader is gone, so live output should stop."""
+
+
+# One keep-alive connection per client process, over a bare socket.
+#
+# Two measurements drove this: importing http.client costs ~48 ms of a ~60 ms
+# client startup (it pulls in email/ssl machinery we never use against
+# 127.0.0.1), and a request on an already-open socket costs 1-4 ms while a new
+# one through the reverse tunnel costs ~100 ms. So the socket is opened by hand,
+# TCP_NODELAY is set, and the connection is reused for the 2-3 requests one
+# `wl run` makes.
+_CONN = {"sock": None, "file": None}
+
+
+def _drop_connection() -> None:
+    fileobj = _CONN.get("file")
+    sock = _CONN.get("sock")
+    _CONN["sock"] = None
+    _CONN["file"] = None
+    for item in (fileobj, sock):
+        try:
+            if item is not None:
+                item.close()
+        except Exception:
+            pass
+
+
+def _connect(timeout: float):
+    """Returns (socket, file object) for the tunnel, reusing a live one."""
+    sock = _CONN.get("sock")
+    if sock is not None:
+        try:
+            # A connection closed by the agent must be detected before writing.
+            sock.settimeout(0)
+            probe = sock.recv(1, socket.MSG_PEEK)
+            if probe == b"":
+                _drop_connection()
+            else:
+                sock.settimeout(timeout)
+                return _CONN["sock"], _CONN["file"]
+        except (BlockingIOError, socket.timeout):
+            sock.settimeout(timeout)
+            return _CONN["sock"], _CONN["file"]
+        except OSError:
+            _drop_connection()
+    sock = socket.create_connection(("127.0.0.1", PORT), timeout=timeout)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    fileobj = sock.makefile("rb")
+    _CONN["sock"] = sock
+    _CONN["file"] = fileobj
+    return sock, fileobj
+
+
+def _read_response(fileobj) -> tuple:
+    """Reads one HTTP/1.1 response. Returns (status, body bytes, keep_alive)."""
+    line = fileobj.readline()
+    if not line:
+        raise ConnectionError("agent closed the connection")
+    parts = line.split(None, 2)
+    if len(parts) < 2:
+        raise ConnectionError("malformed status line: %r" % line[:80])
+    status = int(parts[1])
+    length = None
+    keep_alive = True
+    while True:
+        header = fileobj.readline()
+        if not header or header in (b"\r\n", b"\n"):
+            break
+        name, _, value = header.partition(b":")
+        key = name.strip().lower()
+        if key == b"content-length":
+            length = int(value.strip())
+        elif key == b"connection":
+            keep_alive = value.strip().lower() != b"close"
+    if length is None:
+        raise ConnectionError("response had no Content-Length")
+    body = fileobj.read(length)
+    if len(body) != length:
+        raise ConnectionError("short response body (%d of %d)"
+                              % (len(body), length))
+    return status, body, keep_alive
+
+
 def api(path: str, payload: dict = None, timeout: float = None) -> dict:
-    """One HTTP call to the agent. Raises TransportError, never OSError."""
+    """One HTTP call to the agent. Raises TransportError, never OSError.
+
+    Deliberately hand-rolled over a socket: the peer is always the loopback end
+    of the tunnel, so URL parsing, proxy lookup and TLS are dead weight.
+    """
     if not TOKEN:
         raise TransportError(
             "no token: run install-win.ps1 on the Windows side, or check "
             "~/WinLinuxBridge/config/bridge.env", "NO_TOKEN")
-    url = "http://127.0.0.1:%d%s" % (PORT, path)
-    data = None
-    headers = {"Authorization": "Bearer " + TOKEN}
+    body = b""
+    headers = [("Authorization", "Bearer " + TOKEN),
+               ("Accept", "application/json"),
+               ("Host", "127.0.0.1:%d" % PORT)]
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
-    request = urllib.request.Request(url, data=data, headers=headers,
-                                     method="POST" if data else "GET")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers.append(("Content-Type", "application/json; charset=utf-8"))
+    method = "POST" if payload is not None else "GET"
+    head = ["%s %s HTTP/1.1" % (method, path)]
+    head.extend("%s: %s" % item for item in headers)
+    head.append("Content-Length: %d" % len(body))
+    raw_request = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
+
+    span = timeout or CONNECT_TIMEOUT * 4
     try:
-        with urllib.request.urlopen(request, timeout=timeout or CONNECT_TIMEOUT * 4) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", "replace")
-        except Exception:
-            pass
-        try:
-            parsed = json.loads(body)
-            detail = parsed.get("detail") or parsed.get("error") or body
-        except Exception:
-            detail = body or str(exc)
-        raise TransportError("agent rejected the request (HTTP %d): %s"
-                             % (exc.code, detail), "AGENT_ERROR")
-    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as exc:
+        sock, fileobj = _connect(span)
+        sock.settimeout(span)
+        sock.sendall(raw_request)
+        status, raw, keep_alive = _read_response(fileobj)
+        if not keep_alive:
+            _drop_connection()
+    except TransportError:
+        raise
+    except (socket.timeout, ConnectionError, OSError, ValueError) as exc:
+        _drop_connection()
         raise TransportError(
             "cannot reach the bridge at 127.0.0.1:%d (%s). "
             "The Windows side is down or the tunnel dropped; it self-heals in "
             "10-30 s, or start it with win\\start-gui.cmd." % (PORT, exc))
+    if status >= 400:
+        text = raw.decode("utf-8", "replace")
+        try:
+            parsed = json.loads(text)
+            detail = parsed.get("detail") or parsed.get("error") or text
+        except Exception:
+            detail = text or ("HTTP %d" % status)
+        raise TransportError("agent rejected the request (HTTP %d): %s"
+                             % (status, detail), "AGENT_ERROR")
     try:
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -182,6 +286,27 @@ def render_result(result: dict, mode: str) -> None:
                                 result.get("job_id", ""), name))
 
 
+def render_tail(result: dict) -> None:
+    """Diagnostics only: used after the output was already streamed live."""
+    stdout = result.get("stdout") or {}
+    stderr = result.get("stderr") or {}
+    detail = result.get("detail") or ""
+    timed_out = result.get("state") == "TIMEOUT"
+    # The agent's `detail` already says "execution timeout after Ns", so only add
+    # the kill note when it is not there: two near identical lines read like two
+    # separate problems.
+    if detail and not (timed_out and "timeout" in detail.lower()):
+        sys.stderr.write("[winbridge] %s\n" % detail)
+    elif detail and timed_out:
+        sys.stderr.write("[winbridge] %s; the process tree was killed\n" % detail)
+    elif timed_out:
+        sys.stderr.write("[winbridge] execution timeout; the process tree was killed\n")
+    for name, stream in (("stdout", stdout), ("stderr", stderr)):
+        if stream.get("capture_truncated"):
+            sys.stderr.write("[winbridge] %s capture truncated: data was discarded; "
+                             "retained output at %s\n" % (name, stream.get("path", "")))
+
+
 def exit_code_for(result: dict) -> int:
     state = result.get("state")
     if state == "SUCCEEDED":
@@ -231,6 +356,129 @@ def wait_for(job_id: str, deadline: float, poll: float = None) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# live output: behave like a local terminal while the job keeps running
+# --------------------------------------------------------------------------- #
+STREAM_TICK = env_float("WL_STREAM_TICK", 0.4)
+
+
+def _drain(job_id: str, cursors: dict, sink_stdout, sink_stderr) -> bool:
+    """Copies any new bytes of both streams to the given sinks.
+
+    Returns True when either stream reported a cursor reset (capture cap or a
+    recreated job), so the caller can tell the user once.
+    """
+    reset = False
+    for stream, sink in (("stdout", sink_stdout), ("stderr", sink_stderr)):
+        if sink is None:
+            continue
+        try:
+            data = api("/job/logs",
+                       {"job_id": job_id, "stream": stream,
+                        "since": cursors.get(stream, 0), "max_bytes": 65536},
+                       timeout=max(CONNECT_TIMEOUT * 4, 30.0))
+        except TransportError:
+            # A transient read failure must not abort a still-running job.
+            return reset
+        if data.get("reset"):
+            reset = True
+        text = data.get("text") or ""
+        if text:
+            try:
+                sink.write(text)
+                sink.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                # The reader went away (Ctrl+C, `| head`). Keep the job alive and
+                # stop trying to print; the records stay on disk.
+                raise StopStreaming()
+        cursors[stream] = int(data.get("next") or cursors.get(stream, 0))
+    return reset
+
+
+def stream_job(job_id: str, deadline: float, out_mode: str) -> dict:
+    """Follows a running job, printing output the moment it appears.
+
+    One `/job/logs` call with cursors returns new output AND the job state, and
+    the agent answers as soon as either the output grows or the state changes.
+    That is what keeps a once-per-second command looking evenly spaced: the old
+    drain-then-sleep-status loop quantised arrivals to a 400 ms tick, so lines
+    that appeared just after a drain were delayed by up to a full tick.
+
+    The job itself is untouched; stopping the client (Ctrl+C) never kills it.
+    Returns the terminal status record, or the last status if the budget ran out.
+    """
+    cursors = {"stdout": 0, "stderr": 0}
+    info = {"job_id": job_id, "state": "UNKNOWN"}
+    warned_reset = False
+    out_sink = sys.stdout if out_mode == "text" else None
+    err_sink = sys.stderr if out_mode == "text" else None
+
+    def emit(data):
+        """Writes whatever arrived. Raises StopStreaming if the reader is gone."""
+        nonlocal warned_reset
+        for stream, sink in (("stdout", out_sink), ("stderr", err_sink)):
+            block = data.get(stream) or {}
+            if block.get("reset") and not warned_reset:
+                warned_reset = True
+                sys.stderr.write("[winbridge] output history was truncated; "
+                                 "early bytes are no longer on disk\n")
+            cursors[stream] = int(block.get("next") or cursors.get(stream, 0))
+            text = block.get("text") or ""
+            if text and sink is not None:
+                try:
+                    sink.write(text)
+                    sink.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    raise StopStreaming()
+
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return info
+            data = api("/job/logs",
+                       {"job_id": job_id, "follow": True, "cursors": cursors,
+                        "wait": min(STATUS_WAIT, remaining), "max_bytes": 65536},
+                       timeout=max(CONNECT_TIMEOUT * 4,
+                                   min(STATUS_WAIT, remaining) + 15.0))
+            emit(data)
+            info = {"job_id": job_id, "state": data.get("state"),
+                    "exit_code": data.get("exit_code"),
+                    "error_code": data.get("error_code")}
+            if data.get("terminal") or data.get("state") in TERMINAL:
+                # One last read so the tail is never lost.
+                tail = api("/job/logs",
+                           {"job_id": job_id, "follow": True, "cursors": cursors,
+                            "wait": 0, "max_bytes": 65536},
+                           timeout=max(CONNECT_TIMEOUT * 4, 30.0))
+                emit(tail)
+                info = {"job_id": job_id, "state": tail.get("state"),
+                        "exit_code": tail.get("exit_code"),
+                        "error_code": tail.get("error_code")}
+                return info
+    except StopStreaming:
+        # The local reader closed (Ctrl+C, `| head`). Keep following the job so
+        # the caller still gets the real state and exit code, but print nothing.
+        sys.stderr.write("[winbridge] output reader closed; still following job "
+                         "%s (wl job status %s)\n" % (job_id, job_id))
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return info
+                data = api("/job/logs",
+                           {"job_id": job_id, "follow": True, "cursors": cursors,
+                            "wait": min(STATUS_WAIT, remaining), "max_bytes": 1},
+                           timeout=max(CONNECT_TIMEOUT * 4, remaining + 15.0))
+                info = {"job_id": job_id, "state": data.get("state"),
+                        "exit_code": data.get("exit_code"),
+                        "error_code": data.get("error_code")}
+                if data.get("terminal"):
+                    return info
+        except TransportError:
+            return info
+
+
+# --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
 def cmd_run(args) -> int:
@@ -275,13 +523,17 @@ def cmd_run(args) -> int:
         # Ask the agent to hold the start call briefly: a command that finishes
         # inside this window comes back complete, so the whole `wl run` is ONE
         # round trip. Anything slower still returns its durable job id.
-        payload["wait"] = min(START_WAIT, wait_seconds)
+        # Text mode uses a much shorter window because it streams afterwards: a
+        # long wait here would sit on the output instead of showing it.
+        start_window = START_WAIT_TEXT if out_mode == "text" else START_WAIT
+        start_window = min(start_window, wait_seconds)
+        payload["wait"] = start_window
 
     try:
         info = api("/job/start", payload,
                    timeout=(max(CONNECT_TIMEOUT, 15.0) if args.no_wait else
                             min(wait_seconds, max(CONNECT_TIMEOUT, 15.0,
-                                                  min(START_WAIT, wait_seconds) + 10.0))))
+                                                  payload.get("wait", 0.0) + 10.0))))
         if not isinstance(info.get("job_id"), str) or not info["job_id"]:
             raise TransportError("agent returned no job_id", "AGENT_ERROR")
     except TransportError as exc:
@@ -310,7 +562,12 @@ def cmd_run(args) -> int:
         return exit_code_for(info)
 
     try:
-        info = wait_for(job_id, deadline)
+        # Stream while it runs so a long job behaves like a local terminal;
+        # json/summary modes cannot stream, they need the final record only.
+        if out_mode == "text":
+            info = stream_job(job_id, deadline, out_mode)
+        else:
+            info = wait_for(job_id, deadline)
     except TransportError as exc:
         # The job keeps running on Windows. Say so instead of pretending.
         if out_mode == "json":
@@ -364,7 +621,12 @@ def cmd_run(args) -> int:
         return EXIT_TRANSPORT
 
     result.setdefault("request_id", request_id)
-    render_result(result, out_mode)
+    if out_mode == "text":
+        # Text mode already streamed the program output live; printing it again
+        # would double every line. Only the diagnostics below still apply.
+        render_tail(result)
+    else:
+        render_result(result, out_mode)
     return exit_code_for(result)
 
 
@@ -580,6 +842,53 @@ def cmd_list(args) -> int:
     return EXIT_OK
 
 
+def client_version() -> str:
+    """The delivery version this client was shipped with.
+
+    Read from VERSION next to the script so `wl version` reports the product
+    version on a machine whose Windows side is unreachable, and it never
+    disagrees with what the installer uploaded.
+    """
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "VERSION")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            value = fh.read().strip()
+        return value or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def cmd_version(args) -> int:
+    """Prints the client version, and the agent's when the bridge answers."""
+    version = client_version()
+    try:
+        ping = api("/ping", timeout=max(CONNECT_TIMEOUT, 3.0))
+        agent = {"ok": bool(ping.get("ok")), "reachable": True,
+                 "version": ping.get("version"), "host": ping.get("host"),
+                 "python": ping.get("python")}
+    except TransportError as exc:
+        agent = {"ok": False, "reachable": False, "detail": str(exc)}
+    if args.json:
+        emit_json({"client": {"version": version, "python": sys.version.split()[0]},
+                   "agent": agent})
+        return EXIT_OK
+    sys.stdout.write("wl (client) : %s  python %s\n"
+                     % (version, sys.version.split()[0]))
+    if agent.get("reachable"):
+        same = agent.get("version") == version
+        sys.stdout.write("agent       : %s  (%s)  host %s  python %s\n"
+                         % (agent.get("version"), "same" if same else "different",
+                            agent.get("host"), agent.get("python")))
+        if not same:
+            sys.stderr.write("wl: client and agent versions differ; run the "
+                             "installer (or extract the full archive) on both sides\n")
+    else:
+        sys.stdout.write("agent       : unreachable (%s)\n"
+                         % (agent.get("detail") or "no answer"))
+    return EXIT_OK
+
+
 def cmd_doctor(args) -> int:
     try:
         data = api("/doctor", timeout=max(CONNECT_TIMEOUT * 4, 60.0))
@@ -682,6 +991,9 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor")
     doc.add_argument("--json", action="store_true")
 
+    ver = sub.add_parser("version")
+    ver.add_argument("--json", action="store_true")
+
     batch = sub.add_parser("batch")
     batch.add_argument("--file", default="", help="plan JSON path; default reads stdin")
     batch.add_argument("--request-id", default="", help="prefix used for per-step dedupe")
@@ -712,6 +1024,7 @@ def main(argv: list) -> int:
         "cancel": cmd_cancel,
         "list": cmd_list,
         "doctor": cmd_doctor,
+        "version": cmd_version,
         "batch": cmd_batch,
     }
     handler = handlers[args.action]
