@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-lightgrey.svg)](#环境要求)
 [![Python](https://img.shields.io/badge/python-3.13%20内置-informational.svg)](#开箱即用)
-[![Version](https://img.shields.io/badge/version-1.4.0-success.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.1-success.svg)](CHANGELOG.md)
 
 </div>
 
@@ -87,7 +87,7 @@ Linux 只要访问本机 `127.0.0.1` 就能抵达跑在 Windows 上的控制代�
 ## 快速开始
 
 从 [GitHub Releases](https://github.com/Fatmear/WinLinuxBridge/releases/latest) 下载
-`WinLinuxBridge-1.4.0.zip`，完整解压，不能只取源代码压缩包或单独复制脚本。
+`WinLinuxBridge-1.4.1.zip`，完整解压，不能只取源代码压缩包或单独复制脚本。
 Linux 端的交付目录放在 SSH 登录用户的家目录 `~/WinLinuxBridge` 即可；这不是系统
 `/root` 目录，不需要 root。Windows 图形安装器也可自动上传并创建该目录。
 

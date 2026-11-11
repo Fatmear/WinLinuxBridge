@@ -12,7 +12,7 @@ inbound port, no port forwarding, no admin rights on either side, and no third-p
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Python](https://img.shields.io/badge/python-3.13%20bundled-informational.svg)](#zero-install)
-[![Version](https://img.shields.io/badge/version-1.4.0-success.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.1-success.svg)](CHANGELOG.md)
 
 </div>
 
@@ -90,7 +90,7 @@ system-wide.
 
 ## Quick start
 
-Download `WinLinuxBridge-1.4.0.zip` from
+Download `WinLinuxBridge-1.4.1.zip` from
 [GitHub Releases](https://github.com/Fatmear/WinLinuxBridge/releases/latest) and extract the
 complete archive, not just the source-code archive or individual scripts. On Linux, keep
 the delivery directory at `~/WinLinuxBridge` under the SSH user's home, not `/root`.

@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-11-11
+
+Responsive execution: a command answers in one round trip, output appears
+as the program produces it, and the AI skill library gives agents a place
+to record what they learned.
+
 ### Added
 
 - `example/` AI skill library in the delivery folder. `example/README.md` is the
