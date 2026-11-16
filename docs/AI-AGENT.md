@@ -133,6 +133,34 @@ wl run --timeout 30 'while (1 -eq 1) { Get-Date -Format "HH:mm:ss"; Start-Sleep 
 `.cmd` / `.bat` 本身仍需命令解释器；任意数据应优先传给实际的 `.exe`，
 不要把设备命令拼进 `--shell cmd` 的脚本文本。
 
+### 3.1 从 Windows 再去连第三台设备（ssh / plink / scp）
+
+常见用法：Linux 上让 AI 通过 `wl` 让 Windows 去 `ssh` 另一台板子。
+**交互式 ssh 在这里没有意义**：没有终端，而且它会吃掉后面的任务。
+
+```bash
+# 推荐：一次性执行远端命令后退出（不进交互）
+wl run --exe ssh -- -T -o BatchMode=yes -o ConnectTimeout=8 \
+        user@192.168.1.104 "uname -a"
+
+# cmd 字符串写法也可以，但必须给远端命令，并加 -n（禁止读 stdin）
+wl run --shell cmd 'ssh -n -o BatchMode=yes user@192.168.1.104 "uname -a"'
+```
+
+要点：
+
+- **一定带远端命令**（`ssh host "cmd"`）。不带就是交互式 shell，
+  会一直等输入直到超时被杀。
+- 用 `--exe ssh -- ...` 或加 `-n`；两者都让 ssh 不读 stdin，也避开下一个坑。
+- **曾经的真故障**：早先 `wl run "ssh host"`（交互式、无 `-n`）会把
+  **下一条 `wl run` 的命令送给远端设备执行**——本机该跑的 `dir` 跑到板子上
+  变成 `-bash: line 2: cmd: command not found`，客户端却看着像"成功"。
+  现在这类命令会被识别并绕开常驻 shell，但**仍应显式写 `-n` 或给远端命令**。
+- 需要交互输入（输 yes、密码）的 ssh 在 `wl run` 下**做不到**：
+  用密钥 + `BatchMode=yes`，或改用 `plink -pw`（明文风险自负）。
+- 要反复下命令的长会话，用 `wl run --no-wait` 起远端脚本，
+  再用 `wl job logs` 跟进度；不要指望保持交互会话。
+
 `wl job result` 与 `wl run` 一样传播任务退出码；未结束返回 124，
 启动失败返回 126，取消返回 130。`wl batch` 桥接失败返回 125，
 等待未完成返回 124，已结束但存在失败步骤返回 1。

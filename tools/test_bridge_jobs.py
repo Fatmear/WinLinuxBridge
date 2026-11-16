@@ -461,5 +461,302 @@ class WindowsExecutionTests(unittest.TestCase):
                 manager.close()
 
 
+class WarmShellRaceTests(unittest.TestCase):
+    """A killed shell must not make its reader thread explode.
+
+    `kill()` swaps `self.proc` for None while a reader thread can still be
+    running. Reading `self.proc.stdout` from that thread then raised
+    "'NoneType' object has no attribute 'stdout'" - a traceback from a daemon
+    thread after an ordinary timeout or cancel, which is what showed up in
+    gui.log. The reader now pins the process locally and treats a torn-down
+    pipe as end of output.
+    """
+
+    @staticmethod
+    def _shell():
+        shell = jobs._WarmShell.__new__(jobs._WarmShell)
+        shell.kind = "cmd"
+        shell.proc = None
+        shell.lock = jobs.threading.Lock()
+        shell.started_at = 0.0
+        shell.commands = 0
+        return shell
+
+    def test_reader_survives_proc_dropped_mid_stream(self):
+        """The exact shape of the reported crash.
+
+        `kill()` sets `self.proc = None` and closes the pipe. A reader that is
+        between two `read()` calls then had nothing to read from next: the old
+        code re-read `self.proc.stdout` on every iteration and blew up. Here the
+        pipe keeps yielding single bytes with no newline, and the process is
+        dropped after the first byte - so the second iteration is the one that
+        used to raise.
+        """
+
+        class EndlessPipe:
+            def __init__(self, on_read):
+                self.on_read = on_read
+
+            def read(self, _n):
+                self.on_read()
+                return b"x"
+
+        class FakeProc:
+            def __init__(self, pipe):
+                self.stdout = pipe
+                self.stdin = io.BytesIO()
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        shell = self._shell()
+        reads = {"n": 0}
+
+        def drop_proc_after_first_read():
+            reads["n"] += 1
+            if reads["n"] == 1:
+                # What kill() does: detach the process while the reader runs.
+                shell.proc = None
+
+        shell.proc = FakeProc(EndlessPipe(drop_proc_after_first_read))
+
+        errors = []
+        real_hook = jobs.threading.excepthook
+
+        def hook(args):
+            errors.append(args.exc_value)
+
+        jobs.threading.excepthook = hook
+        try:
+            result = shell._run_locked("ver >nul", 0.3, None)
+            # Let any daemon reader finish before checking the hook.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                alive = [t for t in jobs.threading.enumerate()
+                         if t.name.startswith("warm-") and t.is_alive()]
+                if not alive:
+                    break
+                time.sleep(0.01)
+        finally:
+            jobs.threading.excepthook = real_hook
+
+        self.assertGreater(reads["n"], 1, "reader stopped before the risky read")
+        self.assertEqual([str(e) for e in errors], [],
+                         "reader thread raised instead of ending cleanly")
+        self.assertTrue(result["timed_out"])
+
+    def test_run_locked_reports_unavailable_when_spawn_yields_nothing(self):
+        shell = self._shell()
+        # A spawn that returns without setting a process (the interpreter
+        # vanished between the probe and the Popen) must be reported as an
+        # error, not crash on `None.stdout`.
+        with mock.patch.object(jobs._WarmShell, "_spawn", lambda self: None):
+            result = shell._run_locked("ver >nul", 0.1, None)
+        self.assertEqual(result["error"], "warm shell unavailable")
+        self.assertIsNone(result["code"])
+        self.assertFalse(result["timed_out"])
+
+    def test_kill_during_run_does_not_raise(self):
+        class BlockingPipe:
+            """Blocks in read() until the shell is killed, like a real pipe."""
+
+            def __init__(self):
+                self.release = jobs.threading.Event()
+
+            def read(self, _n):
+                self.release.wait(5)
+                raise ValueError("read of closed file")
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = BlockingPipe()
+                self.stdin = io.BytesIO()
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        shell = self._shell()
+        proc = FakeProc()
+        shell.proc = proc
+
+        errors = []
+        real_hook = jobs.threading.excepthook
+
+        def hook(args):
+            errors.append(args.exc_value)
+
+        jobs.threading.excepthook = hook
+        try:
+            started = jobs.threading.Event()
+            real_reader_start = jobs.threading.Thread.start
+
+            def start_and_release(thread):
+                real_reader_start(thread)
+                started.set()
+
+            with mock.patch.object(jobs.threading.Thread, "start", start_and_release):
+                result = shell._run_locked("ver >nul", 0.2, None)
+            # Let the reader hit the closed pipe, then finish.
+            proc.stdout.release.set()
+            deadline = time.monotonic() + 5
+            while jobs.threading.active_count() > 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            jobs.threading.excepthook = real_hook
+
+        self.assertEqual([str(e) for e in errors], [])
+        self.assertTrue(result["timed_out"])
+
+
+class WarmShellEligibilityTests(unittest.TestCase):
+    """Which commands must NOT go through the resident shell.
+
+    Regression for the reported scenario: from Linux an AI ran
+    `wl run "ssh user@device"`. ssh reads stdin, and the warm shell uses stdin
+    as its command channel, so ssh swallowed the *next* command and it ran on
+    the remote device instead of locally. A separate check is needed because the
+    decision has to be made from the command text, before anything is started.
+    """
+
+    @staticmethod
+    def manager():
+        manager = jobs.JobManager.__new__(jobs.JobManager)
+        return manager
+
+    def eligible(self, command, shell="cmd", **extra):
+        payload = dict({"cmd": command}, **extra)
+        return self.manager()._warm_eligible(shell, payload, [])
+
+    def test_ssh_is_not_eligible(self):
+        for command in (
+            "ssh bob@10.0.0.1",
+            "ssh.exe -i key host",
+            r'"C:\Windows\System32\OpenSSH\ssh.exe" -i "k" host',
+            'ssh -T host "run something"',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.eligible(command),
+                                 "ssh would steal the command channel")
+
+    def test_other_stdin_readers_are_not_eligible(self):
+        for command in (
+            "plink -ssh host",
+            "scp file host:/tmp",
+            "sftp host",
+            "set /p answer=prompt",
+            "more bigfile.txt",
+            "findstr pattern",
+            "type file.txt | more",
+            "anything < input.txt",
+            "pause",
+            "Read-Host -Prompt name",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.eligible(command))
+
+    def test_ordinary_commands_are_still_eligible(self):
+        # The warm path is the whole point of the optimisation, so the guard
+        # must not become "everything takes the slow path".
+        for command in (
+            "dir C:\\Users",
+            "echo hello",
+            "ipconfig /all",
+            "Get-ChildItem -Force",
+            "powershell -NoProfile -Command \"Get-Date\"",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.eligible(command),
+                                "a plain command must keep the fast path")
+
+    def test_stdin_payload_still_disables_the_warm_path(self):
+        self.assertFalse(self.eligible("echo hi", stdin="data"))
+
+    def test_exe_form_never_uses_the_warm_shell(self):
+        payload = {"exe": "ssh.exe", "argv": ["host"], "cmd": None}
+        self.assertFalse(self.manager()._warm_eligible("cmd", payload, []))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows cmd quoting")
+class CmdQuotingTests(unittest.TestCase):
+    """A command line that starts with a quote must survive the warm path.
+
+    `cmd /c <text>` strips the first and last quote when <text> begins with a
+    quote, which mangled:
+        "C:\\Windows\\System32\\OpenSSH\\ssh.exe" -V -i "C:\\...\\key"
+    into "The filename, directory name, or volume label syntax is incorrect".
+    Writing the text to a .cmd file removes that rule.
+    """
+
+    def test_leading_quote_command_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = jobs.JobManager(directory)
+            try:
+                # Four quotes: the exe is quoted and so is an argument. cmd /c
+                # strips the first and last quote, which corrupts the middle
+                # ("The directory name is invalid"). Two quotes happen to
+                # survive, which is why this stayed hidden.
+                command = ('"%s" /c echo "two words"' %
+                           os.path.join(os.environ["SystemRoot"], "System32",
+                                        "cmd.exe"))
+                self.assertTrue(manager._warm_eligible(
+                    "cmd", {"cmd": command}, []))
+                info = manager.start({"cmd": command, "shell": "cmd", "timeout": 20})
+                final = manager.wait_terminal(info["job_id"], 30)
+                result = manager.read_result(info["job_id"])
+                out = (result["stdout"].get("text") or "")
+                self.assertEqual(final["state"], "SUCCEEDED", out)
+                self.assertIn("two words", out)
+            finally:
+                manager.close()
+
+    def test_exit_code_survives_the_batch_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = jobs.JobManager(directory)
+            try:
+                info = manager.start({"cmd": "exit /b 42", "shell": "cmd",
+                                      "timeout": 20})
+                final = manager.wait_terminal(info["job_id"], 30)
+                result = manager.read_result(info["job_id"])
+                self.assertEqual(final["exit_code"], 42,
+                                 client.exit_code_for(result))
+            finally:
+                manager.close()
+
+    def test_batch_file_is_removed_after_the_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = jobs.JobManager(directory)
+            try:
+                info = manager.start({"cmd": "echo one", "shell": "cmd",
+                                      "timeout": 20})
+                manager.wait_terminal(info["job_id"], 30)
+                # The terminal record is published before the worker returns, so
+                # the cleanup in _run_warm's finally block can still be a few
+                # milliseconds behind. Poll briefly instead of asserting on the
+                # first look.
+                leftovers = []
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    leftovers = [n for n in os.listdir(manager.temp_dir)
+                                 if n.endswith(".cmd")]
+                    if not leftovers:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(leftovers, [], "batch file leaked into tmp")
+            finally:
+                manager.close()
+
+
 if __name__ == "__main__":
     unittest.main()

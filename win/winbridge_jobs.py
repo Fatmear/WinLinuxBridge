@@ -177,7 +177,7 @@ def decode_bytes(raw: bytes) -> str:
 #
 # What the warm shell cannot do, and what happens then:
 #   * a command that reads stdin would swallow the next command  -> such jobs
-#     never use it (see WARM_INELIGIBLE_SHELLS / payload["stdin"])
+#     never use it (see WARM_STDIN_READERS below, and payload["stdin"])
 #   * a command that hangs blocks the shell forever              -> on timeout the
 #     shell is killed and rebuilt, and the job is reported TIMEOUT as usual
 #   * two commands at once would interleave their output          -> a per-shell
@@ -187,6 +187,47 @@ WARM_SHELLS = ("cmd", "powershell")
 WARM_LOCK_TIMEOUT = 0.25
 WARM_ENABLED = (os.environ.get("WL_WARM_SHELLS") or "1").strip().lower() not in (
     "0", "false", "no", "off")
+
+# Programs that consume stdin, and must therefore never run inside a warm shell.
+#
+# The warm shell feeds commands THROUGH its stdin, so a program that reads stdin
+# eats the next command instead of running it. Observed on the real bridge: an
+# AI ran `wl run "ssh device"` from Linux; ssh took the following command and
+# executed it on the REMOTE host (`-bash: line 2: cmd: command not found`), so a
+# job that was meant to run locally silently ran somewhere else.
+#
+# This can only be decided by looking at the command text, because the decision
+# is made before the process starts. A false positive costs one interpreter
+# start (~120 ms), a false negative corrupts an unrelated job - so the list
+# errs towards matching.
+#
+# `ssh -n`, `ssh -T host cmd` and friends do not read stdin, but they still
+# spawn the same binary and the check is textual; those pay the slower path too.
+# Callers that care can use --exe/--argv, which never uses the warm shell.
+WARM_STDIN_READERS = (
+    # remote shells - the reported case
+    r"\bssh(\.exe)?\b",
+    r"\bplink(\.exe)?\b",
+    r"\bputty(\.exe)?\b",
+    r"\bscp(\.exe)?\b",
+    r"\bsftp(\.exe)?\b",
+    r"\btelnet(\.exe)?\b",
+    r"\bwinpty(\.exe)?\b",
+    # interactive prompters that block on a missing stdin
+    r"\bmore(\.exe)?\b",
+    r"\bsort(\.exe)?\b",
+    r"\bfind(\.exe)?\b",
+    r"\bfindstr(\.exe)?\b",
+    r"\bchoice(\.exe)?\b",
+    r"\bset\s*/p\b",
+    r"\bpause\b",
+    # anything that reads a byte stream from stdin
+    r"<",
+    # powershell's own stdin readers
+    r"\bRead-Host\b",
+    r"\$\w+\s*=\s*\[Console\]::In\b",
+)
+WARM_STDIN_READER_RE = re.compile("|".join(WARM_STDIN_READERS), re.IGNORECASE)
 # A single command's output is streamed through one marker line; anything bigger
 # than this means the marker was never found and the shell must be rebuilt.
 WARM_MAX_OUTPUT = 64 * 1024 * 1024
@@ -337,6 +378,15 @@ class _WarmShell:
                 self.proc = None
                 return {"out": "", "code": None, "timed_out": False,
                         "error": "warm shell unavailable"}
+        # Pin the process to a local. `kill()` swaps `self.proc` for None while
+        # a reader thread may still be running, and reading `self.proc.stdout`
+        # from here then raised "'NoneType' object has no attribute 'stdout'"
+        # from a daemon thread - a traceback in the log with no caller to
+        # report it to, right after a normal timeout or cancel.
+        proc = self.proc
+        if proc is None or proc.stdout is None or proc.stdin is None:
+            return {"out": "", "code": None, "timed_out": False,
+                    "error": "warm shell unavailable"}
         tag = "WLX" + uuid.uuid4().hex[:12]
         chunk = b""
         if self.kind == "powershell":
@@ -369,8 +419,12 @@ class _WarmShell:
             total = 0
             while True:
                 try:
-                    piece = self.proc.stdout.read(1)
+                    piece = proc.stdout.read(1)
                 except (OSError, ValueError):
+                    # The shell was killed under us (timeout, cancel, restart):
+                    # ValueError is the "read of closed file" case and OSError
+                    # covers a torn-down pipe. Both mean end of output, not a
+                    # crash in a thread nobody is watching.
                     state["eof"] = True
                     break
                 if not piece:
@@ -404,8 +458,8 @@ class _WarmShell:
         threading.Thread(target=reader, name="warm-" + self.kind,
                          daemon=True).start()
         try:
-            self.proc.stdin.write(chunk)
-            self.proc.stdin.flush()
+            proc.stdin.write(chunk)
+            proc.stdin.flush()
         except (OSError, ValueError):
             done.set()
             self.kill()
@@ -1061,6 +1115,13 @@ class JobManager:
         command = payload.get("cmd")
         if not isinstance(command, str):
             return False
+        # A program that reads stdin would consume the command channel and the
+        # following command would run on the other end of that program. This is
+        # the `wl run "ssh host"` case reported from Linux; see
+        # WARM_STDIN_READERS for why the check is textual.
+        if WARM_STDIN_READER_RE.search(command):
+            log.info("warm %s skipped: command may read stdin", shell_label)
+            return False
         if shell_label == "cmd" and "%" in command:
             # Text written to a cmd /K shell is read as a batch file, where `%i`
             # is a FOR variable and `%var%` is expanded at parse time. A command
@@ -1083,12 +1144,29 @@ class JobManager:
 
         # Nested `cmd /c` (or a plain script block for powershell) is what keeps
         # `exit`, `set`, `cd` and friends from leaking into the next command.
-        # The command text is passed through untouched: it already went through
-        # cmd's own parsing once, and re-quoting here broke any command that
-        # contained a quote, a pipe or a redirect.
         command = payload.get("cmd") or ""
+        temp_path = None
         if shell_label == "cmd":
-            wrapped = "cmd /c " + command
+            # Written to a .cmd file instead of being pasted after `cmd /c`.
+            #
+            # `cmd /c <text>` applies a special rule when <text> starts with a
+            # quote: it strips that quote and the LAST quote on the line. So
+            #     cmd /c "C:\...\ssh.exe" -V -i "C:\...\key"
+            # loses both quotes around the exe and dies with "The filename,
+            # directory name, or volume label syntax is incorrect". /s does not
+            # help (it keeps the same rule), and doubling the quotes only works
+            # when the text does not already contain quotes of its own.
+            #
+            # A file removes the rule from the equation: cmd reads the file as a
+            # batch file, so the text is parsed exactly once, the way a user
+            # would expect. This is also what build_argv does for the spawn
+            # path, so both paths now share one quoting model.
+            temp_path = _mkstemp(self.temp_dir, ".cmd")
+            with open(temp_path, "w", encoding="mbcs", errors="replace",
+                      newline="") as fh:
+                fh.write("@echo off\r\n" +
+                         command.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
+            wrapped = 'cmd /c "%s"' % temp_path
         else:
             wrapped = command
 
@@ -1113,7 +1191,16 @@ class JobManager:
 
         run_started = now_ms()
         self._timing(job_id, "process_spawn_ms", 0.0)
-        result = shell.run(wrapped, timeout, on_line=emit)
+        try:
+            result = shell.run(wrapped, timeout, on_line=emit)
+        finally:
+            # The batch file exists only for this command. Leaving it behind
+            # would grow temp_dir by one file per warm-path cmd job.
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
         elapsed = now_ms() - run_started
         self._timing(job_id, "process_run_ms", elapsed)
         self._timing(job_id, "warm_shell", 1.0)
