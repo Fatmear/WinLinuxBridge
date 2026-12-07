@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`wl run` no longer waits out the whole budget when it talks to an older
+  Windows agent.** The 1.4.1 client follows a job with
+  `POST /job/logs {"follow": true, "cursors": {...}}`, which answers with both
+  streams **and** `state`/`terminal`. A 1.4.0 agent ignores `follow`/`cursors`
+  and returns a plain `read_log` document for one stream, so `state`/`terminal`
+  were never present and the client sat on its own deadline. A 2 s command
+  looked like a **60 s** (`--timeout 30`) or **150 s** (default) hang even though
+  `wl job status` already showed `SUCCEEDED`. The client now detects the legacy
+  reply shape and falls back to draining each stream by cursor plus polling
+  `/job/status`, and says so once on stderr
+  (`agent does not support streamed job output ... update the Windows side`).
+  Measured against a real 1.4.0 agent: 150.3 s -> 3.7 s, 60.4 s -> 2.7 s, and ten
+  consecutive OmniCOM CLI sends went from ~600 s to 26 s.
+- `win/winbridge_agent.py` reported `VERSION = "1.4.0"` even in the 1.4.1
+  release, because the release commit only bumped the `VERSION` file. A freshly
+  installed 1.4.1 bundle therefore always printed `client and agent versions
+  differ`. The constant now matches the shipped version.
+
 ## [1.4.1] - 2026-11-11
 
 Responsive execution: a command answers in one round trip, output appears

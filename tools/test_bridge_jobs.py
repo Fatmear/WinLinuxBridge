@@ -366,6 +366,92 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(client.api("/job/result", {}), data)
 
 
+class LegacyAgentTests(unittest.TestCase):
+    """A 1.4.0 Windows agent has no follow/cursors protocol.
+
+    Its `job_logs` handler ignores ``follow`` and returns a plain ``read_log``
+    document for one stream, so there is no ``state``/``terminal`` in the reply.
+    The 1.4.1 client used to treat that as "still running" and sat on its own
+    deadline: a 2 s job looked like a 60-150 s hang even though the job had
+    finished. These regressions pin the fallback that drains each stream by
+    cursor and polls the real status.
+    """
+
+    def setUp(self):
+        client._drop_connection()
+
+    def tearDown(self):
+        client._drop_connection()
+
+    def test_legacy_reply_is_detected(self):
+        legacy = {"job_id": "j1", "stream": "stdout", "from": 0, "next": 5,
+                  "reset": False, "bytes_total": 5, "eof": True, "text": "done\n"}
+        self.assertTrue(client._looks_like_legacy_logs(legacy))
+        modern = {"job_id": "j1", "state": "SUCCEEDED", "terminal": True,
+                  "stdout": {"text": "done\n", "next": 5},
+                  "stderr": {"text": "", "next": 0}}
+        self.assertFalse(client._looks_like_legacy_logs(modern))
+
+    def test_legacy_consume_wraps_a_single_stream(self):
+        seen = []
+        cursors = {"stdout": 0, "stderr": 0}
+        client._legacy_consume(
+            {"stream": "stdout", "next": 6, "reset": False, "text": "hello\n"},
+            cursors, seen.append)
+        self.assertEqual(seen, [{"stdout": {"text": "hello\n", "next": 6,
+                                            "reset": False}}])
+        self.assertEqual(cursors["stdout"], 6)
+
+    def test_legacy_tick_drains_and_reports_terminal(self):
+        """One tick must drain both streams AND see a finished job at once."""
+        cursors = {"stdout": 0, "stderr": 0}
+        printed = []
+
+        def responder(path, payload, **kwargs):
+            if path == "/job/logs":
+                stream = payload["stream"]
+                if stream == "stdout":
+                    return {"stream": "stdout", "next": 5,
+                            "text": "done\n", "reset": False}
+                return {"stream": "stderr", "next": 0, "text": "", "reset": False}
+            return {"job_id": "j1", "state": "SUCCEEDED", "exit_code": 0}
+
+        with mock.patch.object(client, "api", side_effect=responder):
+            info = client._legacy_tick("j1", cursors, printed.append,
+                                       client.time.monotonic() + 5)
+        self.assertEqual(info["state"], "SUCCEEDED")
+        self.assertEqual(cursors["stdout"], 5)
+        self.assertEqual(len(printed), 2)   # one emit per drained stream
+
+    def test_stream_job_falls_back_instead_of_waiting_for_the_deadline(self):
+        """The regression: a finished job must be returned on the first tick.
+
+        Before the fix the follow loop never saw ``terminal``, so it returned
+        only when the deadline expired. Here the whole job is finished from the
+        very first reply, and the elapsed time must stay tiny.
+        """
+        def responder(path, payload, **kwargs):
+            if path == "/job/logs":
+                # Old agent: ignores follow/cursors, answers one stream only.
+                stream = payload.get("stream") or "stdout"
+                if stream == "stdout":
+                    return {"stream": "stdout", "next": 3, "text": "ok\n",
+                            "reset": False}
+                return {"stream": "stderr", "next": 0, "text": "", "reset": False}
+            return {"job_id": "j1", "state": "SUCCEEDED", "exit_code": 0}
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "api", side_effect=responder), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            began = time.monotonic()
+            info = client.stream_job("j1", began + 60.0, "text")
+            elapsed = time.monotonic() - began
+        self.assertEqual(info["state"], "SUCCEEDED")
+        self.assertLess(elapsed, 5.0)      # pre-fix this was the full deadline
+        self.assertIn("ok", out.getvalue())
+        self.assertIn("falling back", err.getvalue())
+
+
 class ClockTests(unittest.TestCase):
     """Deadlines must survive a wall-clock jump; only timestamps may use it."""
 

@@ -81,6 +81,24 @@ class StopStreaming(Exception):
     """Raised when the local reader is gone, so live output should stop."""
 
 
+def _looks_like_legacy_logs(data: dict) -> bool:
+    """True when a `/job/logs` reply came from a pre-1.4.1 agent.
+
+    The follow/cursors protocol added in 1.4.1 answers with *both* streams plus
+    ``state``/``terminal``. An older Windows agent ignores ``follow`` and
+    ``cursors`` entirely and returns a plain ``read_log`` document for one
+    stream - ``stream``/``from``/``next``/``text`` and nothing else. Treating
+    that as a follow reply meant ``terminal`` was never present, so the client
+    sat on its own deadline: a 2 s job looked like a 60-150 s hang even though
+    ``wl job status`` already showed SUCCEEDED (the mixed-version bug).
+    """
+    if not isinstance(data, dict):
+        return False
+    if "state" in data or "terminal" in data:
+        return False
+    return "stream" in data or "next" in data
+
+
 # One keep-alive connection per client process, over a bare socket.
 #
 # Two measurements drove this: importing http.client costs ~48 ms of a ~60 ms
@@ -394,6 +412,58 @@ def _drain(job_id: str, cursors: dict, sink_stdout, sink_stderr) -> bool:
     return reset
 
 
+def _legacy_consume(data: dict, cursors: dict, emit) -> None:
+    """Consume one single-stream ``read_log`` reply from an old agent.
+
+    A pre-1.4.1 agent answers a follow request with a plain ``read_log``
+    document (``stream``/``next``/``text``) for **one** stream, so it is wrapped
+    into the follow shape and handed to the same sink.
+    """
+    stream = str(data.get("stream") or "stdout")
+    block = {"text": data.get("text") or "",
+             "next": int(data.get("next") or cursors.get(stream, 0)),
+             "reset": bool(data.get("reset"))}
+    # Advance the cursor here as well as in ``emit``: ``_legacy_tick`` reads it
+    # to ask for the next slice, and a caller that passes a plain sink (a test,
+    # or the StopStreaming path) must not leave it stranded at 0.
+    if block["next"]:
+        cursors[stream] = block["next"]
+    emit({stream: block})
+
+
+def _legacy_tick(job_id: str, cursors: dict, emit, deadline: float) -> dict:
+    """One drain+poll cycle for an agent that has no follow protocol.
+
+    Drains each stream from its cursor and asks for the job state separately, so
+    a finished job is noticed on the very next tick instead of at the deadline.
+    A short sleep keeps a still-running job from spinning the CPU.
+    """
+    for stream in ("stdout", "stderr"):
+        try:
+            data = api("/job/logs",
+                       {"job_id": job_id, "stream": stream,
+                        "since": cursors.get(stream, 0), "max_bytes": 65536},
+                       timeout=max(CONNECT_TIMEOUT * 4, 30.0))
+        except TransportError:
+            # A transient read failure must not abort a still-running job.
+            data = {}
+        if data:
+            _legacy_consume(data, cursors, emit)
+    try:
+        # ``wait=0`` returns immediately; the agent has no follow protocol, so
+        # long-polling here would just repeat the same 15 s stall.
+        info = api("/job/status", {"job_id": job_id, "wait": 0},
+                   timeout=max(CONNECT_TIMEOUT * 4, 30.0))
+    except TransportError:
+        return {"job_id": job_id, "state": "UNKNOWN"}
+    state = info.get("state")
+    if state not in TERMINAL:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.1, remaining))
+    return info
+
+
 def stream_job(job_id: str, deadline: float, out_mode: str) -> dict:
     """Follows a running job, printing output the moment it appears.
 
@@ -431,15 +501,36 @@ def stream_job(job_id: str, deadline: float, out_mode: str) -> dict:
                     raise StopStreaming()
 
     try:
+        legacy = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return info
+            if legacy:
+                # Pre-1.4.1 agent: it ignores follow/cursors and never reports
+                # state, so the follow loop below would sit here until the
+                # client's deadline (a 2 s job looked like a 60-150 s hang).
+                # Poll the real status and drain each stream by cursor instead.
+                info = _legacy_tick(job_id, cursors, emit, deadline)
+                if info.get("state") in TERMINAL:
+                    return info
+                if info.get("_gone"):
+                    return info
+                continue
             data = api("/job/logs",
                        {"job_id": job_id, "follow": True, "cursors": cursors,
                         "wait": min(STATUS_WAIT, remaining), "max_bytes": 65536},
                        timeout=max(CONNECT_TIMEOUT * 4,
                                    min(STATUS_WAIT, remaining) + 15.0))
+            if _looks_like_legacy_logs(data):
+                # An old agent answered: switch to the legacy drain/poll loop
+                # from the next iteration (this reply still carries output).
+                legacy = True
+                sys.stderr.write("[winbridge] agent does not support streamed "
+                                 "job output; falling back to status polling "
+                                 "(update the Windows side to 1.4.1+)\n")
+                _legacy_consume(data, cursors, emit)
+                continue
             emit(data)
             info = {"job_id": job_id, "state": data.get("state"),
                     "exit_code": data.get("exit_code"),
@@ -450,10 +541,11 @@ def stream_job(job_id: str, deadline: float, out_mode: str) -> dict:
                            {"job_id": job_id, "follow": True, "cursors": cursors,
                             "wait": 0, "max_bytes": 65536},
                            timeout=max(CONNECT_TIMEOUT * 4, 30.0))
-                emit(tail)
-                info = {"job_id": job_id, "state": tail.get("state"),
-                        "exit_code": tail.get("exit_code"),
-                        "error_code": tail.get("error_code")}
+                if not _looks_like_legacy_logs(tail):
+                    emit(tail)
+                    info = {"job_id": job_id, "state": tail.get("state"),
+                            "exit_code": tail.get("exit_code"),
+                            "error_code": tail.get("error_code")}
                 return info
     except StopStreaming:
         # The local reader closed (Ctrl+C, `| head`). Keep following the job so

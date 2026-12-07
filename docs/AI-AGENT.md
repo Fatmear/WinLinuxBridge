@@ -127,6 +127,19 @@ wl run --timeout 30 'while (1 -eq 1) { Get-Date -Format "HH:mm:ss"; Start-Sleep 
 - 客户端中途断线/按 Ctrl+C **不会**杀掉 Windows 任务；用
   `wl job status <id>` 继续跟，`wl job cancel <id>` 才终止。
 
+**两侧版本要一致**：`wl version` 会分别打印客户端和 agent 版本，不一致时给
+提示。1.4.1 客户端跟 1.4.0 之前的 Windows agent 通信时，agent 不认识
+`/job/logs` 的 `follow` 游标协议，只在回包里给单流文本、不给作业状态；客户端
+会自动降级成"按游标读输出 + 轮询 `job status`"，并在 stderr 打一行：
+
+```
+[winbridge] agent does not support streamed job output; falling back to status
+polling (update the Windows side to 1.4.1+)
+```
+
+降级后行为是正确的（命令结束就立即返回），只是每条命令多几次往返。看到这行就
+在 Windows 侧重跑一次安装器升级 agent，升级后这行消失。
+
 `--exe ... -- args...` 是**首选**写法：路径含空格、单引号、中文、UNC 时不会出错。
 `--shell none` 后的多个参数也按 argv 传递，保留空参数、引号和 shell 元字符；
 单个完整命令行字符串仍兼容旧调用，由 Windows 原生解析，不经过 shell。
