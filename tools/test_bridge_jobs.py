@@ -536,6 +536,25 @@ class SkillMemoryTests(unittest.TestCase):
         self.assertNotIn("bk_loader", out,
                          "a recorded skill must stop being suggested")
 
+    def test_a_command_that_finishes_in_the_start_window_is_recorded(self):
+        """The regression: short commands take the ``completed`` shortcut.
+
+        That branch returned before the tracker ran, so a command that failed
+        instantly - the most common kind of retry loop - was never noticed.
+        """
+        def responder(path, payload, **kwargs):
+            return {"job_id": "j1", "completed": True, "state": "FAILED",
+                    "exit_code": 7, "request_id": payload.get("request_id")}
+
+        with mock.patch.object(client, "api", side_effect=responder), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            client.main(["run", "--shell", "cmd", "exit /b 7"])
+        state = client._read_json(client.effort_path(), {})
+        self.assertTrue(state, "the fast-failure path must still be tracked")
+        entry = next(iter(state.values()))
+        self.assertEqual(entry["failures"], 1)
+
 
 class ClockTests(unittest.TestCase):
     """Deadlines must survive a wall-clock jump; only timestamps may use it."""

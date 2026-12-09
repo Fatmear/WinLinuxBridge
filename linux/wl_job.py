@@ -803,6 +803,10 @@ def cmd_run(args) -> int:
     if info.get("completed"):
         info.setdefault("request_id", request_id)
         render_result(info, out_mode)
+        # A command that finished inside the start window returns here, so this
+        # is the *only* place a short failing command passes through.
+        with contextlib.suppress(Exception):
+            track_effort(info, " ".join(command), time.monotonic() - run_started)
         return exit_code_for(info)
 
     try:
@@ -827,6 +831,10 @@ def cmd_run(args) -> int:
         return EXIT_TRANSPORT
 
     if info.get("state") not in TERMINAL:
+        # A run that ate the whole budget is exactly the "this was hard" case
+        # the reminder exists for, so record it before reporting.
+        with contextlib.suppress(Exception):
+            track_effort(info, " ".join(command), time.monotonic() - run_started)
         if out_mode == "json":
             emit_json({
                 "request_id": request_id, "job_id": job_id,
