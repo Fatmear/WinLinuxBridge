@@ -452,6 +452,91 @@ class LegacyAgentTests(unittest.TestCase):
         self.assertIn("falling back", err.getvalue())
 
 
+class SkillMemoryTests(unittest.TestCase):
+    """The CLI must make "write down what was hard" a one-command action.
+
+    Telling an agent in a doc to remember this was ignored in practice: only the
+    agent knows a task needed six attempts, and under pressure the write-up is
+    the first thing dropped.  These regressions pin the two halves that fix it -
+    a frictionless ``wl skill new`` and an effort tracker that notices the
+    shape of a struggle and says so once (R-300).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+        self.example = self.root / "example"
+        (self.example / "_template").mkdir(parents=True)
+        (self.example / "SKILLS.md").write_text(
+            "# skills\n\n| skill | role | when |\n| --- | --- | --- |\n",
+            encoding="utf-8")
+        self._patch = mock.patch.dict(os.environ,
+                                      {"WL_STATE_DIR": str(self.root / "state")})
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+
+    def run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "_example_dir", return_value=str(self.example)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = client.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_new_writes_the_six_section_skeleton(self):
+        rc, out, _ = self.run_main(
+            ["skill", "new", "omnicom-serial", "--summary", "串口怎么用",
+             "--command", 'wl run --shell cmd "echo hi"'])
+        self.assertEqual(rc, 0, out)
+        text = (self.example / "omnicom-serial" / "README.md").read_text(encoding="utf-8")
+        for section in ("用途", "前置条件", "用法", "判定标准", "已知坑", "验证"):
+            self.assertIn("## " + section, text)
+        self.assertIn('wl run --shell cmd "echo hi"', text)
+
+    def test_new_registers_the_skill_once(self):
+        self.run_main(["skill", "new", "omnicom-serial", "--summary", "串口"])
+        index = (self.example / "SKILLS.md").read_text(encoding="utf-8")
+        self.assertIn("`omnicom-serial`", index)
+        self.run_main(["skill", "new", "omnicom-serial", "--summary", "串口"])
+        index2 = (self.example / "SKILLS.md").read_text(encoding="utf-8")
+        self.assertEqual(index.count("`omnicom-serial`"),
+                         index2.count("`omnicom-serial`"),
+                         "a second run must not duplicate the row")
+
+    def test_repeated_failures_trigger_one_nudge(self):
+        for _ in range(3):
+            client.track_effort({"state": "FAILED"}, "bk_loader -p COM3", 2.0)
+        state = client._read_json(client.effort_path(), {})
+        entry = state["bk_loader -p"]
+        self.assertEqual(entry["failures"], 3)
+        self.assertGreater(entry["told"], 0, "the agent must be told once")
+
+    def test_a_single_fast_success_stays_quiet(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            client.track_effort({"state": "SUCCEEDED"}, "echo hi", 0.4)
+        self.assertNotIn("[skill]", err.getvalue())
+
+    def test_a_long_successful_task_is_still_worth_recording(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            client.track_effort({"state": "SUCCEEDED"}, "bk_loader -p COM3",
+                                client.EFFORT_SECONDS + 1)
+        self.assertIn("[skill]", err.getvalue())
+        self.assertIn("wl skill new", err.getvalue())
+
+    def test_nudge_lists_only_unrecorded_struggles(self):
+        for _ in range(3):
+            client.track_effort({"state": "FAILED"}, "bk_loader -p COM3", 2.0)
+        # Record it through the same helper the other tests use, so this test
+        # writes into its own temporary example/ and not the repository's.
+        self.run_main(["skill", "new", "bk-loader-p"])
+        rc, out, _ = self.run_main(["skill", "nudge"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("bk_loader", out,
+                         "a recorded skill must stop being suggested")
+
+
 class ClockTests(unittest.TestCase):
     """Deadlines must survive a wall-clock jump; only timestamps may use it."""
 

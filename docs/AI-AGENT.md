@@ -25,6 +25,16 @@ wl lanes             # 看共享目录里有什么
 "Windows 侧守护未运行"，并提示在 Windows 上双击 `win\start-gui.cmd` 点「启动」。
 守护每 10s 自愈一次，等 10~30s 再试一次即可。
 
+### 收工前 10 秒自检（别跳过）
+
+任务结束时问自己一句：**这次有没有"试了很多次才对"的地方？**
+有就立刻记，没有就跳过。两条命令足够：
+
+```bash
+wl skill nudge                     # 有哪些疑难任务还没写成技能
+wl skill new <名称> --summary "..." --command '<实际跑通的那条>'
+```
+
 ## 2. 技能库 `example/`：先复用，再动手
 
 `~/WinLinuxBridge/example/` 是**给 AI 的技能库**，里面每个子文件夹都是一件
@@ -85,14 +95,32 @@ cat ~/WinLinuxBridge/example/<skill>/README.md # 4. 只读你要用的那一个
 - 结论依赖本机事实（COM 口、工具版本、波特率、单板差异、路径）；
 - 你写了临时脚本并跑通了。
 
-做法：
+**只有你知道有多难**：CLI 看不到你试了几次，所以 `wl run` 会在客观证据出现时
+自己提醒你——同一条命令失败 3 次，或单次跑了 5 分钟以上，stderr 会打出：
+
+```
+[skill] 这次的 'bk_loader -p' 尝试了 4 次、累计 120s（3 次失败）。
+        ...
+            wl skill new bk-loader-p
+```
+
+看到这段就用它给的命令立刻记，别拖到"下次再说"（拖了一定会忘）。手动查还有哪些
+疑难任务没记录：
 
 ```bash
-ls ~/WinLinuxBridge/example/                       # 先搜，避免重复目录
-cp -r ~/WinLinuxBridge/example/_template ~/WinLinuxBridge/example/<新技能名>
-# 编辑 example/<新技能名>/README.md（用 _template 里的六段结构）
-vim ~/WinLinuxBridge/example/SKILLS.md             # 回技能清单加一行
+wl skill nudge        # 列出"花时间/反复失败但还没写成技能"的任务
 ```
+
+一条命令生成骨架并登记到清单，不需要手抄模板：
+
+```bash
+wl skill new bk-loader --summary "BKFIL 烧录参数与判据" \
+  --command 'wl run --shell cmd "bk_loader -p COM3 -b 1500000 fw.bin"'
+wl skill list         # 看已经有哪些技能
+```
+
+`wl skill new` 已经把六段结构写好并预填了命令，你只需把 `……` 换成真实内容
+（尤其是**踩过的坑**）。不要自己 `mkdir` + 抄 `_template`，多一步就容易跳过。
 
 写 `README.md` 的六段：**用途 / 前置条件 / 用法 / 判定标准 / 已知坑 / 验证**。
 命令必须是你**实际跑通过**的那一条，去掉令牌和密码。

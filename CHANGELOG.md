@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`wl skill`: recording a hard-won procedure is now one command.** The docs
+  already told agents to write down what took a long time, and it was ignored —
+  under task pressure the write-up is the first thing dropped, and a hand-copied
+  template is one extra step to skip. `wl skill new <name>` now creates the
+  folder, writes the six-section skeleton with the caller's command already in
+  «用法», and appends the row to `SKILLS.md`; `wl skill list` shows what exists;
+  `wl skill nudge` lists tasks that struggled and are not recorded yet.
+- **The CLI now notices a struggle instead of relying on memory.** Only the agent
+  knows it took six attempts, so `wl run` tracks per-command effort in
+  `~/WinLinuxBridge/state/effort.json` and prints a one-line `[skill]` reminder
+  (on stderr, stdout stays JSON) when the same command failed 3 times or a single
+  run took over 5 minutes — with the exact `wl skill new …` to run. It says so
+  once per 30 minutes, so it cannot become noise. Thresholds are tunable with
+  `WL_SKILL_SECONDS` / `WL_SKILL_FAILURES` / `WL_SKILL_COOLDOWN`.
+
+### Changed
+
+- `docs/AI-AGENT.md` and `example/README.md` describe the two commands and add a
+  "10-second wrap-up check" step, instead of only asking for discipline.
+
 ### Fixed
 
 - **`wl run` no longer waits out the whole budget when it talks to an older

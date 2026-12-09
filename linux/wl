@@ -136,6 +136,9 @@ WinLinuxBridge (Linux side)
 
   wl status                  one screen: tunnel, agent, shared dirs
   wl ping                    agent identity (host, user, screen, python)
+  wl skill                   record a hard-won procedure as a reusable skill
+       new <name> [--summary "..." --command '<worked cmd>']
+       list | nudge
   wl run [opts] <command>    run a command on Windows
        --shell auto|powershell|cmd|none   --timeout SEC   --cwd PATH
   wl ps                      list visible Windows windows
@@ -243,6 +246,13 @@ batch)
     need_token
     [ -f "$JOB_CLIENT" ] || die "batch: missing $JOB_CLIENT"
     exec "${PY[@]}" "$JOB_CLIENT" batch "$@"
+    ;;
+
+skill)
+    # Deliberately token-free: writing down what was hard is local bookkeeping
+    # and must work even while the Windows side is unreachable.
+    [ -f "$JOB_CLIENT" ] || die "skill: missing $JOB_CLIENT"
+    exec "${PY[@]}" "$JOB_CLIENT" skill "$@"
     ;;
 
 ps)

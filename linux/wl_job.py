@@ -28,10 +28,12 @@ Exit codes (stable, script friendly)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import socket
 import sys
+import tempfile
 import time
 import uuid
 
@@ -571,9 +573,159 @@ def stream_job(job_id: str, deadline: float, out_mode: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# skill memory: the one thing the CLI cannot see is how *hard* a task was
+# --------------------------------------------------------------------------- #
+def _state_dir() -> str:
+    """Where the client keeps per-machine notes that must outlive one call.
+
+    Not under the delivery folder: an upgrade replaces that tree, and the point
+    of these files is to survive one.  ``WL_STATE_DIR`` overrides it for tests.
+    """
+    override = (os.environ.get("WL_STATE_DIR") or "").strip()
+    if override:
+        base = override
+    else:
+        base = os.path.join(os.path.expanduser("~"), "WinLinuxBridge", "state")
+    try:
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        return base
+    return base
+
+
+def _read_json(path: str, default):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def _write_json(path: str, value) -> None:
+    """Atomic replace, so a crash never leaves a half-written footprint."""
+    directory = os.path.dirname(path) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".wl-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(value, handle, ensure_ascii=False, indent=1)
+                handle.write("\n")
+            os.replace(tmp, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+    except OSError:
+        pass                    # a read-only home must never fail a command
+
+
+def effort_path() -> str:
+    return os.path.join(_state_dir(), "effort.json")
+
+
+def _task_signature(result: dict, command: str) -> str:
+    """A stable key for "the same thing I tried before".
+
+    The raw command text changes on every iteration (``ping -n 4`` becomes
+    ``ping -n 6``), so the marker is the command plus the **verb and the first
+    token** of it - close enough to catch "I kept fighting the same command" and
+    loose enough that a re-worded retry still counts (R-300).
+    """
+    words = (command or "").strip().split()
+    head = " ".join(words[:2])[:80]
+    return head or result.get("job_id") or "?"
+
+
+#: A task that took this long, or failed this many times, is worth a skill.
+EFFORT_SECONDS = env_float("WL_SKILL_SECONDS", 300.0)
+EFFORT_FAILURES = int(env_float("WL_SKILL_FAILURES", 3.0))
+#: Don't nag more than this often in one machine (seconds).
+EFFORT_COOLDOWN = env_float("WL_SKILL_COOLDOWN", 1800.0)
+
+
+def track_effort(result: dict, command: str, elapsed: float) -> None:
+    """Record one run and, when it looks like a fight, say so once.
+
+    The CLI cannot read "this was hard, I retried six times and only the last
+    attempt worked" - only the agent knows that.  What it *can* observe is the
+    shape of the effort: the same command failing over and over, or a single
+    call that ate minutes.  That is enough to make the reminder arrive exactly
+    when it is earned, instead of a generic nag after every command that
+    everybody learns to ignore.
+
+    The note is written to stderr (stdout stays pure JSON) and names the command
+    that should become a skill, plus the one-liner that creates it.
+    """
+    state = _read_json(effort_path(), {})
+    if not isinstance(state, dict):
+        state = {}
+    now = time.time()
+    signature = _task_signature(result, command)
+    entry = state.get(signature) or {"runs": 0, "failures": 0,
+                                     "first": now, "told": 0.0}
+    if not isinstance(entry, dict):
+        entry = {"runs": 0, "failures": 0, "first": now, "told": 0.0}
+    entry["runs"] = int(entry.get("runs") or 0) + 1
+    entry["last"] = now
+    if result.get("state") != "SUCCEEDED":
+        entry["failures"] = int(entry.get("failures") or 0) + 1
+    entry["elapsed"] = round(max(float(entry.get("elapsed") or 0.0), elapsed), 1)
+    state[signature] = entry
+
+    # Bound the file: keep the most recently touched 40 signatures.
+    if len(state) > 40:
+        ordered = sorted(state.items(), key=lambda item: item[1].get("last", 0))
+        state = dict(ordered[-40:])
+    _write_json(effort_path(), state)
+
+    hard = (entry["failures"] >= EFFORT_FAILURES
+            or entry["elapsed"] >= EFFORT_SECONDS)
+    if not hard:
+        return
+    if now - float(entry.get("told") or 0.0) < EFFORT_COOLDOWN:
+        return
+    entry["told"] = now
+    _write_json(effort_path(), state)
+    _skill_nudge(signature, entry)
+
+
+def _skill_nudge(signature: str, entry: dict) -> None:
+    """One stderr paragraph, phrased so it survives being skimmed."""
+    name = _suggest_skill_name(signature)
+    failures = entry.get("failures") or 0
+    suffix = "（{} 次失败）".format(failures) if failures else ""
+    sys.stderr.write(
+        "\n[skill] 这次的 {sig!r} 尝试了 {runs} 次、累计 {elapsed:.0f}s{fail}。\n"
+        "        这类\"试了很多次才对\"的经过，下次别再重新试错——\n"
+        "        CLI 看不到难度，只有你知道。收工前把它沉淀下来：\n"
+        "            wl skill new {name}\n"
+        "        然后把实际跑通的那条命令、判定标准和踩过的坑填进去\n"
+        "        （六段结构见 example/_template/README.md）。\n"
+        "        如果这次不值得记录，忽略本提示即可，30 分钟内不再重复。\n"
+        .format(sig=signature, runs=entry.get("runs", 1),
+                elapsed=float(entry.get("elapsed") or 0.0),
+                fail=suffix, name=name))
+
+
+def _suggest_skill_name(signature: str) -> str:
+    """Turn 'bk_loader -p COM3' into a kebab-case skill folder suggestion."""
+    keep = []
+    for char in signature.lower():
+        if char.isalnum():
+            keep.append(char)
+        elif keep and keep[-1] != "-":
+            keep.append("-")
+    slug = "".join(keep).strip("-")
+    return slug[:40] or "new-skill"
+
+
+# --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
 def cmd_run(args) -> int:
+    run_started = time.monotonic()
     request_id = args.request_id or ("cli-" + uuid.uuid4().hex[:16])
     # --json is the short form of --output json, and it must win over text.
     out_mode = "json" if args.json else args.output
@@ -719,6 +871,10 @@ def cmd_run(args) -> int:
         render_tail(result)
     else:
         render_result(result, out_mode)
+    # Remember that this command was fought over; a long or repeatedly failing
+    # one earns a one-line reminder to write it down while it is still fresh.
+    with contextlib.suppress(Exception):
+        track_effort(result, " ".join(command), time.monotonic() - run_started)
     return exit_code_for(result)
 
 
@@ -934,6 +1090,164 @@ def cmd_list(args) -> int:
     return EXIT_OK
 
 
+def _example_dir() -> str:
+    """``example/`` next to this client, or under the home bridge folder."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(os.path.dirname(here), "example"),
+        os.path.join(os.path.expanduser("~"), "WinLinuxBridge", "example"),
+    ]
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return candidates[0]
+
+
+SKILL_SECTIONS = ("用途", "前置条件", "用法", "判定标准", "已知坑", "验证")
+
+
+def _skill_readme(name: str, summary: str, command: str) -> str:
+    """The six-section skeleton, pre-filled with what the caller already knows."""
+    lines = [f"# {name} — {summary or '一句话说明它只解决什么问题'}", "",
+             "> 由 `wl skill new` 生成的骨架。请把 `……` 换成实际内容，",
+             "> 尤其是**实际跑通过的那条命令**和**踩过的坑**。", ""]
+    for section in SKILL_SECTIONS:
+        lines.append(f"## {section}")
+        if section == "用途":
+            lines += ["", f"- 只解决：{summary or '……'}",
+                      "- 明确不解决（属于别的技能，给出路径）：……"]
+        elif section == "前置条件":
+            lines += ["", "| 项 | 值 | 说明 |", "| --- | --- | --- |",
+                      "| 工具路径 | …… | 在 Windows 哪、什么版本 |",
+                      "| 端口 / 设备 | …… | 谁独占、要不要先放开 |",
+                      "| 谁必须先完成 | `../<other-skill>/README.md` | 用引用，不要复制步骤 |"]
+        elif section == "用法":
+            lines += ["", "```bash", command or "wl run --shell cmd \"echo hello\"", "```"]
+        elif section == "判定标准":
+            lines += ["", "- 成功：输出/日志里出现 `……`",
+                      "- 失败：出现 `……`",
+                      "- 超时如何处理：**不要重跑**，先 `wl job status <id> --json`"]
+        elif section == "已知坑":
+            lines += ["", "1. ……（试错过程中踩过的坑，越具体越省下一次的时间）"]
+        else:                                    # 验证
+            lines += ["", "- 用什么命令确认这套做法现在仍然成立：",
+                      "  ```bash", "  ……", "  ```"]
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_skill(args) -> int:
+    """``wl skill``: the only place that knows *how* to record a skill.
+
+    Docs telling an agent "remember to write a skill" are read once and then
+    forgotten under task pressure.  Making the action a single command with the
+    skeleton already on disk removes the friction that made it get skipped.
+    """
+    action = getattr(args, "skill_action", "") or "list"
+    example = _example_dir()
+
+    if action == "list":
+        index = os.path.join(example, "SKILLS.md")
+        skills = []
+        try:
+            skills = sorted(entry for entry in os.listdir(example)
+                            if os.path.isdir(os.path.join(example, entry))
+                            and not entry.startswith(("_", ".")))
+        except OSError:
+            pass
+        if getattr(args, "json", False):
+            emit_json({"ok": True, "dir": example, "index": index,
+                       "skills": skills,
+                       "effort": _read_json(effort_path(), {})})
+            return EXIT_OK
+        sys.stdout.write(f"技能库：{example}\n")
+        if skills:
+            for entry in skills:
+                sys.stdout.write(f"  {entry}\n")
+        else:
+            sys.stdout.write("  （还没有技能；用 wl skill new <名称> 建一个）\n")
+        return EXIT_OK
+
+    if action == "nudge":
+        state = _read_json(effort_path(), {})
+        hard = {key: value for key, value in state.items()
+                if isinstance(value, dict)
+                and (int(value.get("failures") or 0) >= EFFORT_FAILURES
+                     or float(value.get("elapsed") or 0) >= EFFORT_SECONDS)
+                and not _skill_exists(example, key)}
+        if getattr(args, "json", False):
+            emit_json({"ok": True, "candidates": hard, "dir": example})
+            return EXIT_OK
+        if not hard:
+            sys.stdout.write("没有需要沉淀的疑难任务。\n")
+            return EXIT_OK
+        sys.stdout.write("这些任务花了不少时间/反复失败，值得写成技能：\n")
+        for key, value in hard.items():
+            sys.stdout.write(f"  {key:<40} {value.get('runs', 1)} 次，"
+                             f"{float(value.get('elapsed') or 0):.0f}s\n")
+            sys.stdout.write(f"      wl skill new {_suggest_skill_name(key)}\n")
+        return EXIT_OK
+
+    if action != "new":
+        sys.stderr.write(f"wl: skill: unknown action {action!r}\n")
+        return EXIT_USAGE
+
+    name = _suggest_skill_name(getattr(args, "name", "") or "")
+    if not name or name == "new-skill":
+        sys.stderr.write("wl: skill new needs a name, e.g. wl skill new omnicom-serial\n")
+        return EXIT_USAGE
+    target = os.path.join(example, name)
+    if os.path.isdir(target) and not getattr(args, "force", False):
+        sys.stderr.write(f"wl: 技能 {target} 已存在（加 --force 覆盖 README.md）\n")
+        return EXIT_USAGE
+    summary = (getattr(args, "summary", "") or "").strip()
+    command = (getattr(args, "command", "") or "").strip()
+    readme = os.path.join(target, "README.md")
+    if not (os.path.isfile(readme) and not getattr(args, "force", False)):
+        try:
+            os.makedirs(target, exist_ok=True)
+            with open(readme, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(_skill_readme(name, summary, command))
+        except OSError as exc:
+            sys.stderr.write(f"wl: 无法写入 {readme}：{exc}\n")
+            return EXIT_TRANSPORT
+    added = _register_skill(example, name, summary or "……")
+    if getattr(args, "json", False):
+        emit_json({"ok": True, "skill": name, "path": readme,
+                   "registered": added})
+        return EXIT_OK
+    sys.stdout.write(f"已创建技能骨架：{readme}\n")
+    sys.stdout.write(f"  {'已登记到' if added else '已在'} SKILLS.md 的清单\n")
+    sys.stdout.write("  下一步：用实际跑通的那条命令和踩过的坑，替换文件里的 ……\n")
+    return EXIT_OK
+
+
+def _skill_exists(example: str, signature: str) -> bool:
+    slug = _suggest_skill_name(signature)
+    return os.path.isdir(os.path.join(example, slug))
+
+
+def _register_skill(example: str, name: str, summary: str) -> bool:
+    """Add a row for ``name`` to SKILLS.md unless it is already listed."""
+    index = os.path.join(example, "SKILLS.md")
+    try:
+        with open(index, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    if f"| `{name}` |" in text or f"| {name} |" in text:
+        return False
+    row = f"| `{name}` | {summary} | 处理 {name} 相关任务时 |\n"
+    if not text.endswith("\n"):
+        text += "\n"
+    try:
+        with open(index, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text + row)
+    except OSError:
+        return False
+    return True
+
+
 def client_version() -> str:
     """The delivery version this client was shipped with.
 
@@ -1086,6 +1400,24 @@ def build_parser() -> argparse.ArgumentParser:
     ver = sub.add_parser("version")
     ver.add_argument("--json", action="store_true")
 
+    skill = sub.add_parser(
+        "skill", help="record a hard-won procedure as a reusable skill")
+    skill_sub = skill.add_subparsers(dest="skill_action")
+    skill_new = skill_sub.add_parser("new", help="create a skill skeleton + list it")
+    skill_new.add_argument("name", help="kebab-case folder name, e.g. omnicom-serial")
+    skill_new.add_argument("--summary", default="", help="one line: what it solves")
+    skill_new.add_argument("--command", default="",
+                           help='the command that worked, quoted as one word: '
+                                '--command \'wl run --shell cmd "echo hi"\'')
+    skill_new.add_argument("--force", action="store_true", help="overwrite README.md")
+    skill_new.add_argument("--json", action="store_true")
+    skill_list = skill_sub.add_parser("list", help="what is already recorded")
+    skill_list.add_argument("--json", action="store_true")
+    skill_nudge = skill_sub.add_parser(
+        "nudge", help="tasks that took long or kept failing and are not recorded yet")
+    skill_nudge.add_argument("--json", action="store_true")
+    skill.set_defaults(func=cmd_skill, skill_action="list")
+
     batch = sub.add_parser("batch")
     batch.add_argument("--file", default="", help="plan JSON path; default reads stdin")
     batch.add_argument("--request-id", default="", help="prefix used for per-step dedupe")
@@ -1118,6 +1450,7 @@ def main(argv: list) -> int:
         "doctor": cmd_doctor,
         "version": cmd_version,
         "batch": cmd_batch,
+        "skill": cmd_skill,
     }
     handler = handlers[args.action]
     try:
